@@ -2,26 +2,29 @@
 
 Your Android phone and Windows PC, one device. Files, clipboard, OTPs and laptop control, offline, on any Android.
 
-## What's here (milestone 1: the engine)
+## What's here (milestone 2: encryption and the Windows app)
 
 | Folder | What it is |
 | --- | --- |
-| `core/` | `beam-core`, the protocol engine shared by the Windows app and the Android app: wire format, resumable file transfer with SHA-256 checks, LAN discovery, pairing words |
-| `cli/` | `beam`, a command-line tool to test real transfers between two machines before the apps exist |
+| `core/` | `beam-core`, the engine shared by the Windows app and (through JNI) the Android app: wire format, TLS 1.3 pinned to paired keys, pairing words, LAN discovery, resumable file transfer with SHA-256 checks |
+| `cli/` | `beam`, a command-line tool for testing pairing and transfers between machines |
+| `apps/windows/` | Beam for Windows, a Tauri 2 tray app: pair a phone, drop files to send, accept incoming files |
 
-Coming next: TLS encryption, the Windows app (Tauri), the Android app (Kotlin + Jetpack Compose, calling `beam-core` through JNI).
+Coming next: the Android app (Kotlin + Jetpack Compose, calling `beam-core` through JNI). Until then the CLI stands in for the phone when testing.
 
-> **Not secure yet.** Transfers run over plain TCP in this milestone. Only test on your own Wi-Fi or hotspot.
+**Every connection is encrypted.** Devices pair once by comparing four words; after that, each refuses any device whose key it hasn't paired with, before a single file byte moves.
 
 ## Set up your Windows PC (once)
 
-1. Install Rust: download and run `rustup-init.exe` from https://rustup.rs and accept the defaults. It will also ask you to install the Visual Studio C++ Build Tools; say yes.
+1. Install Rust from https://rustup.rs (accept the defaults, and say yes to the Visual Studio C++ Build Tools). If you installed it for milestone 1, update it instead: `rustup update` (the Windows app needs Rust 1.90 or newer).
 2. Install Git from https://git-scm.com/download/win.
-3. Open **PowerShell** and clone this repo:
+3. Clone the repo in **PowerShell**:
    ```powershell
-   git clone https://github.com/<you>/beam.git
-   cd beam
+   git clone https://github.com/Harziz712/Beam.git
+   cd Beam
    ```
+
+Windows 10 and 11 already include WebView2, which the app uses to draw its window.
 
 ## Run the tests
 
@@ -29,37 +32,65 @@ Coming next: TLS encryption, the Windows app (Tauri), the Android app (Kotlin + 
 cargo test
 ```
 
-You should see `test result: ok. 14 passed`.
+You should see `test result: ok. 26 passed`. These include real TLS connections on your PC: paired devices transferring, strangers refused during the handshake, an impostor PC refused by the phone, pairing needing a "yes" on both screens, and a check that file names and contents never appear unencrypted on the wire.
 
-## Try a real transfer
-
-Build once:
+## Run the Windows app
 
 ```powershell
-cargo build --release
+cargo run -p beam-windows --release
 ```
 
-**Same PC, two windows:**
+The first build takes several minutes; later ones are quick. The first time Beam starts, Windows Firewall asks whether to allow it on private networks: click **Allow**, or phones won't be able to reach it.
+
+Beam lives in the tray. Closing the window hides it, so the PC can still receive; right-click the tray icon and choose **Quit Beam** to stop it. Received files go to `Downloads\Beam`.
+
+## Try pairing and sending with the CLI as the "phone"
+
+The Android app comes next, so for now the CLI plays the phone. With the Windows app running, open PowerShell in the `Beam` folder:
 
 ```powershell
-# Window 1: wait for files
-.\target\release\beam.exe receive --dir $HOME\BeamInbox
+cargo build --release -p beam
 
-# Window 2: send files to it
-.\target\release\beam.exe send 127.0.0.1 C:\path\to\some\file.pdf
+# A pretend phone with its own key (kept in .\phone-test), ready to pair:
+.\target\release\beam.exe --home .\phone-test receive --pair --port 47900 --dir .\phone-inbox
 ```
 
-**Two computers on the same Wi-Fi or hotspot:** run `receive` on one, then on the other:
+1. In the Windows app, click **Pair a phone**. The pretend phone shows up under **Pair a new device**; click **Pair**. (If it doesn't appear within a few seconds, type `127.0.0.1:47900` in the IP box and click **Pair** there.)
+2. The app and the PowerShell window show the same four words. Click **They match** in the app and type `y` in PowerShell.
+3. **PC → phone:** click **Send files** (or drop files on the window). They land in `.\phone-inbox`.
+4. **Phone → PC:** in a second PowerShell window:
+   ```powershell
+   .\target\release\beam.exe --home .\phone-test send 127.0.0.1 C:\path\to\file.pdf
+   ```
+   Click **Accept** in the app.
+5. **A stranger is refused:** `.\target\release\beam.exe --home .\stranger send 127.0.0.1 C:\path\to\file.pdf` fails with "not paired", and the app shows nothing.
 
-```powershell
-.\target\release\beam.exe discover        # lists Beam devices and the exact send command
-.\target\release\beam.exe send 192.168.x.x C:\path\to\file.mp4
+On two PCs on the same Wi-Fi or on your itel's hotspot, it's the same, without `--port 47900` and with the other PC's IP instead of `127.0.0.1` (`beam discover` lists it).
+
+## CLI reference
+
+```text
+beam receive [--dir FOLDER] [--port N] [--yes] [--pair]   wait for files; --pair also lets one new device pair
+beam pair <IP[:PORT]>                                     pair with a device that is open for pairing
+beam send <IP[:PORT]> <FILE>...                           send files to a paired device
+beam discover [--seconds N]                               list Beam devices on this network
+beam devices                                              list paired devices
+beam forget <ID>                                          unpair a device
+beam id                                                   show this device's key fingerprint
+--home FOLDER                                             (any command) where this device's key lives
 ```
 
-Windows Firewall will ask whether to allow `beam.exe` on private networks the first time you run `receive`. Click **Allow**.
+The CLI and the Windows app on one PC share the same key (`%APPDATA%\Beam`), so they are the same device; use `--home` to make a separate one. They can't both listen on port 47820 at once.
 
 **Test resume:** start sending a big file (1 GB+), close the sending window halfway, then send the same file again. It continues from where it stopped.
 
+## How the security works
+
+- **One key per device.** On first run each device makes an Ed25519 key and saves it (`device.key`). Its fingerprint, the SHA-256 of the public key, is the device's ID everywhere.
+- **Pairing.** One device opens a two-minute pairing window; the other connects. Both screens show four words made from both keys. If someone on the network sat in the middle, the keys and therefore the words would differ. Only when both people confirm does each device save the other's fingerprint (`trusted.txt`).
+- **Every connection after that** is TLS 1.3 with a certificate on both sides. Each side's check passes only for a paired fingerprint, so unknown devices are cut off during the handshake. While the pairing window is open, unknown devices may finish the handshake, but the only thing they can do is ask to pair. The `Hello` message must also carry the same fingerprint as the certificate.
+- TLS comes from `rustls` with the `ring` crypto library (it builds on Windows and the Android NDK without extra tools). TLS 1.2 and session resumption are turned off.
+
 ## Protocol in one paragraph
 
-Both sides send `Hello`. The sender sends an `Offer` listing each file's name, size and SHA-256. The receiver answers `Accept` with how many bytes of each file it already has (0 for new files), or `Decline`. The sender streams 1 MiB `Chunk`s from those offsets and a `FileDone` per file; the receiver re-hashes the whole file, moves it into place (never overwriting: `photo (1).jpg`), and answers `FileAck`. Partial data waits in hidden `.beampart` files until the next attempt. Details: `core/src/frame.rs` and `core/src/transfer.rs`.
+After TLS, both sides send `Hello` (protocol v2). Then the connecting device sends either `PairRequest` (each side answers `PairResult`) or an `Offer` listing each file's name, size and SHA-256. The receiver answers `Accept` with how many bytes of each file it already has (0 for new files), or `Decline`. The sender streams 1 MiB `Chunk`s from those offsets and a `FileDone` per file; the receiver re-hashes the whole file, moves it into place (never overwriting: `photo (1).jpg`), and answers `FileAck`. Partial data waits in hidden `.beampart` files until the next attempt. Details: `core/src/frame.rs`, `core/src/session.rs` and `core/src/transfer.rs`.

@@ -1,15 +1,24 @@
-//! `beam` test CLI.
+//! `beam` test CLI. Every connection is TLS 1.3, pinned to paired keys.
 //!
-//!   beam receive [--dir FOLDER] [--port N] [--yes]   wait for files (also announces itself)
-//!   beam send <IP[:PORT]> <FILE>...                  send files to a receiver
-//!   beam discover [--seconds N]                      list Beam devices on this network
-//!   beam words <KEY_A> <KEY_B>                       show pairing words for two keys
+//!   beam receive [--dir FOLDER] [--port N] [--yes] [--pair]   wait for files; --pair also lets one new device pair
+//!   beam pair <IP[:PORT]>                                     pair with a device running `receive --pair`
+//!   beam send <IP[:PORT]> <FILE>...                           send files to a paired device
+//!   beam discover [--seconds N]                               list Beam devices on this network
+//!   beam devices                                              list paired devices
+//!   beam forget <ID>                                          unpair a device (ID as shown by `beam devices`)
+//!   beam id                                                   show this device's name and key fingerprint
+//!
+//! Add `--home FOLDER` to any command to keep this device's key somewhere else, for
+//! example to run two separate "devices" on one PC.
 
 use beam_core::discovery::{self, Announce, Platform, DISCOVERY_PORT};
+use beam_core::frame::FileMeta;
+use beam_core::secure::{DeviceKey, Fingerprint, Tls, TrustStore};
+use beam_core::session::{self, Host, Remote, Served};
 use beam_core::transfer::{self, Identity, Progress};
-use beam_core::{pairing, DEFAULT_PORT};
+use beam_core::DEFAULT_PORT;
 use std::io::{self, BufRead, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,18 +26,31 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+const USAGE: &str = "usage:
+  beam receive [--dir FOLDER] [--port N] [--yes] [--pair]
+  beam pair <IP[:PORT]>
+  beam send <IP[:PORT]> <FILE>...
+  beam discover [--seconds N]
+  beam devices
+  beam forget <ID>
+  beam id
+options for every command: --home FOLDER   where this device's key and paired list live";
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let home = take_flag(&mut args, "--home").map(PathBuf::from).unwrap_or_else(beam_core::default_data_dir);
     let result = match args.first().map(String::as_str) {
-        Some("receive") => cmd_receive(&args[1..]),
-        Some("send") => cmd_send(&args[1..]),
+        Some("receive") => setup(&home).and_then(|d| cmd_receive(&d, &args[1..])),
+        Some("pair") if args.len() == 2 => setup(&home).and_then(|d| cmd_pair(&d, &args[1])),
+        Some("send") if args.len() >= 3 => setup(&home).and_then(|d| cmd_send(&d, &args[1..])),
         Some("discover") => cmd_discover(&args[1..]),
-        Some("words") if args.len() == 3 => {
-            println!("{}", pairing::confirmation_words(args[1].as_bytes(), args[2].as_bytes()).join(" "));
-            Ok(())
-        }
+        Some("devices") => setup(&home).map(|d| cmd_devices(&d)),
+        Some("forget") if args.len() == 2 => setup(&home).and_then(|d| cmd_forget(&d, &args[1])),
+        Some("id") => setup(&home).map(|d| {
+            println!("{}\nkey fingerprint {}\nstored in {}", d.me.device_name, d.tls.fingerprint().to_hex(), home.display());
+        }),
         _ => {
-            eprintln!("usage:\n  beam receive [--dir FOLDER] [--port N] [--yes]\n  beam send <IP[:PORT]> <FILE>...\n  beam discover [--seconds N]\n  beam words <KEY_A> <KEY_B>");
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -41,30 +63,100 @@ fn main() -> ExitCode {
     }
 }
 
-fn identity() -> Identity {
-    let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "This computer".into());
-    let id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) & 0xffff_ffff_ffff);
-    Identity { device_id: id, device_name: host }
+struct Device {
+    tls: Tls,
+    me: Identity,
+}
+
+fn setup(home: &std::path::Path) -> io::Result<Device> {
+    let key = DeviceKey::load_or_create(home)?;
+    let trust = TrustStore::load(home)?;
+    let tls = Tls::new(key, trust)?;
+    let name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "This computer".into());
+    let me = Identity::new(tls.fingerprint(), name);
+    Ok(Device { tls, me })
+}
+
+fn take_flag(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    if i + 1 >= args.len() {
+        return None;
+    }
+    let v = args.remove(i + 1);
+    args.remove(i);
+    Some(v)
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
-fn cmd_receive(args: &[String]) -> io::Result<()> {
+fn with_port(addr: &str) -> String {
+    if addr.contains(':') {
+        addr.to_string()
+    } else {
+        format!("{addr}:{DEFAULT_PORT}")
+    }
+}
+
+fn dial(addr: &str) -> io::Result<TcpStream> {
+    let target = addr
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("can't find {addr}")))?;
+    TcpStream::connect_timeout(&target, Duration::from_secs(8)).map_err(|e| {
+        io::Error::new(e.kind(), format!("can't reach {addr} ({e}). Is `beam receive` running there, on the same Wi-Fi or hotspot?"))
+    })
+}
+
+/// Terminal answers for the receiving side.
+struct Terminal {
+    auto_yes: bool,
+    meter: Meter,
+}
+
+impl Host for Terminal {
+    fn confirm_pairing(&mut self, remote: &Remote, words: [&'static str; 4]) -> bool {
+        println!("\n\"{}\" wants to pair with this device.", remote.name);
+        println!("Check that the other screen shows the same four words:\n");
+        println!("    {}\n", words.map(|w| w.to_uppercase()).join("  "));
+        ask("Do the words match? [y/N] ")
+    }
+
+    fn accept_offer(&mut self, remote: &Remote, files: &[FileMeta]) -> bool {
+        let total: u64 = files.iter().map(|f| f.size).sum();
+        println!("\n{} wants to send {} file(s), {}:", remote.name, files.len(), human(total));
+        for f in files {
+            println!("  {}  {}", f.name, human(f.size));
+        }
+        self.meter = Meter::new();
+        self.auto_yes || ask("Accept? [y/N] ")
+    }
+
+    fn progress(&mut self, _: &Remote, p: &Progress) {
+        self.meter.show(p);
+    }
+}
+
+fn cmd_receive(d: &Device, args: &[String]) -> io::Result<()> {
     let dir = PathBuf::from(flag(args, "--dir").unwrap_or("BeamInbox"));
     let port: u16 = flag(args, "--port").and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
-    let auto_yes = args.iter().any(|a| a == "--yes");
-    let me = identity();
+    let mut host = Terminal { auto_yes: args.iter().any(|a| a == "--yes"), meter: Meter::new() };
+    d.tls.set_pairing_open(args.iter().any(|a| a == "--pair"));
     let listener = TcpListener::bind(("0.0.0.0", port))?;
-    println!("Beam is ready as \"{}\" on port {port}. Files go to {}", me.device_name, dir.display());
-    println!("Waiting for a sender. Press Ctrl+C to stop.");
+    println!("Beam is ready as \"{}\" ({}) on port {port}. Files go to {}", d.me.device_name, d.tls.fingerprint(), dir.display());
+    if d.tls.pairing_open() {
+        println!("Pairing is open: on the other device run  beam pair <this PC's IP>");
+    } else if d.tls.trust().list().is_empty() {
+        println!("No devices are paired yet, so nobody can send. Run  beam receive --pair  to pair one.");
+    }
+    println!("Waiting. Press Ctrl+C to stop.");
 
     // Announce ourselves every 2 s so `beam discover` and the apps can find us.
     let running = Arc::new(AtomicBool::new(true));
     {
         let running = running.clone();
-        let a = Announce { device_id: me.device_id.clone(), device_name: me.device_name.clone(), port, platform: platform() };
+        let a = Announce { device_id: d.me.device_id.clone(), device_name: d.me.device_name.clone(), port, platform: platform() };
         thread::spawn(move || {
             while running.load(Ordering::Relaxed) {
                 let _ = discovery::announce(&a);
@@ -74,39 +166,24 @@ fn cmd_receive(args: &[String]) -> io::Result<()> {
     }
 
     for conn in listener.incoming() {
-        let mut s = match conn {
+        let tcp = match conn {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("connection failed: {e}");
                 continue;
             }
         };
-        let from = s.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
-        let peer = match transfer::handshake(&mut s, &me) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("{from}: handshake failed: {e}");
-                continue;
+        let from = tcp.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+        match session::serve(&d.tls, tcp, &d.me, &dir, &mut host) {
+            Ok(Served::Paired(r)) => {
+                println!("Paired with {} ({}). It can now send to this device.", r.name, r.key);
+                d.tls.set_pairing_open(false);
+                println!("Pairing is closed again.");
             }
-        };
-        let mut meter = Meter::new();
-        let result = transfer::receive(
-            &mut s,
-            &dir,
-            |files| {
-                let total: u64 = files.iter().map(|f| f.size).sum();
-                println!("\n{} ({from}) wants to send {} file(s), {}:", peer.device_name, files.len(), human(total));
-                for f in files {
-                    println!("  {}  {}", f.name, human(f.size));
-                }
-                auto_yes || ask("Accept? [y/N] ")
-            },
-            |p| meter.show(p),
-        );
-        match result {
-            Ok(r) if r.declined => println!("Declined."),
-            Ok(r) => {
-                meter.finish();
+            Ok(Served::PairingDeclined(r)) => println!("Not paired with {}: the words were not confirmed on both screens.", r.name),
+            Ok(Served::Received(_, r)) if r.declined => println!("Declined."),
+            Ok(Served::Received(_, r)) => {
+                host.meter.finish();
                 if r.bytes_resumed > 0 {
                     println!("Picked up {} from an earlier attempt.", human(r.bytes_resumed));
                 }
@@ -114,44 +191,89 @@ fn cmd_receive(args: &[String]) -> io::Result<()> {
                     println!("Saved {}", p.display());
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                eprintln!("\nTransfer stopped: {} disconnected. Send again to resume.", peer.device_name)
+            Err(e) if beam_core::secure::is_not_paired(&e) => {
+                eprintln!("{from}: refused a device that is not paired with this one.")
             }
-            Err(e) => eprintln!("\nTransfer stopped: {e}. Send again to resume."),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                eprintln!("\nTransfer stopped: {from} disconnected. Send again to resume.")
+            }
+            Err(e) => eprintln!("\n{from}: {e}"),
         }
     }
     running.store(false, Ordering::Relaxed);
     Ok(())
 }
 
-fn cmd_send(args: &[String]) -> io::Result<()> {
-    if args.len() < 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: beam send <IP[:PORT]> <FILE>..."));
+fn cmd_pair(d: &Device, addr: &str) -> io::Result<()> {
+    let addr = with_port(addr);
+    let tcp = dial(&addr)?;
+    let paired = session::pair(&d.tls, tcp, &d.me, |remote, words| {
+        println!("Connected to \"{}\".", remote.name);
+        println!("Check that its screen shows the same four words:\n");
+        println!("    {}\n", words.map(|w| w.to_uppercase()).join("  "));
+        ask("Do the words match? [y/N] ")
+    })?;
+    match paired {
+        Some(r) => println!("Paired with {} ({}). Send with:  beam send {addr} <files>", r.name, r.key),
+        None => println!("Not paired: the words were not confirmed on both screens."),
     }
-    let addr = if args[0].contains(':') { args[0].clone() } else { format!("{}:{DEFAULT_PORT}", args[0]) };
+    Ok(())
+}
+
+fn cmd_send(d: &Device, args: &[String]) -> io::Result<()> {
+    let addr = with_port(&args[0]);
     let paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
     print!("Preparing {} file(s)… ", paths.len());
     io::stdout().flush()?;
     let files = transfer::prepare(&paths)?;
     println!("done");
 
-    let mut s = TcpStream::connect(&addr)?;
-    s.set_nodelay(true)?;
-    let peer = transfer::handshake(&mut s, &identity())?;
-    println!("Connected to {}. Waiting for them to accept…", peer.device_name);
+    let tcp = dial(&addr)?;
+    println!("Connecting securely and waiting for them to accept…");
     let id = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1);
     let mut meter = Meter::new();
-    let r = transfer::send(&mut s, id, &files, |p| meter.show(p))?;
+    let (remote, r) = session::send(&d.tls, tcp, &d.me, id, &files, |p| meter.show(p))?;
     if r.declined {
-        println!("{} declined.", peer.device_name);
+        println!("{} declined.", remote.name);
     } else {
         meter.finish();
         if r.bytes_skipped > 0 {
             println!("Resumed: {} was already there, sent the remaining {}.", human(r.bytes_skipped), human(r.bytes_sent));
         }
-        println!("Sent {} file(s) to {}.", files.len(), peer.device_name);
+        println!("Sent {} file(s) to {}.", files.len(), remote.name);
     }
     Ok(())
+}
+
+fn cmd_devices(d: &Device) {
+    let peers = d.tls.trust().list();
+    if peers.is_empty() {
+        println!("No paired devices. Run  beam receive --pair  on one device and  beam pair <its IP>  on the other.");
+    }
+    for p in peers {
+        println!("  {}  {}", p.fingerprint, p.name);
+    }
+}
+
+fn cmd_forget(d: &Device, id: &str) -> io::Result<()> {
+    let id = id.trim().to_lowercase();
+    let matches: Vec<Fingerprint> = d
+        .tls
+        .trust()
+        .list()
+        .into_iter()
+        .map(|p| p.fingerprint)
+        .filter(|fp| fp.short() == id || fp.to_hex() == id || fp.to_hex().starts_with(&id.replace('-', "")))
+        .collect();
+    match matches.as_slice() {
+        [fp] => {
+            d.tls.trust().remove(fp)?;
+            println!("Forgot {fp}. It can no longer connect to this device.");
+            Ok(())
+        }
+        [] => Err(io::Error::new(io::ErrorKind::NotFound, format!("no paired device matches {id}; see  beam devices"))),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{id} matches more than one device; give more of the ID"))),
+    }
 }
 
 fn cmd_discover(args: &[String]) -> io::Result<()> {
@@ -162,7 +284,8 @@ fn cmd_discover(args: &[String]) -> io::Result<()> {
         println!("None found. Is `beam receive` running on the other device, on the same Wi-Fi or hotspot?");
     }
     for (a, addr) in found {
-        println!("  {}  ({:?})  →  beam send {addr} <files>", a.device_name, a.platform);
+        let id = Fingerprint::from_hex(&a.device_id).map(|f| f.short()).unwrap_or_else(|| "old version".into());
+        println!("  {}  ({:?}, {id})  →  {}:{}", a.device_name, a.platform, addr.ip(), a.port);
     }
     Ok(())
 }
@@ -210,6 +333,10 @@ impl Meter {
         Meter { start: Instant::now(), first_done: None, last_draw: Instant::now() - Duration::from_secs(1) }
     }
     fn show(&mut self, p: &Progress) {
+        if self.first_done.is_none() {
+            // Time from the first chunk, not from while the other side was deciding.
+            self.start = Instant::now();
+        }
         let base = *self.first_done.get_or_insert(p.bytes_done);
         if self.last_draw.elapsed() < Duration::from_millis(100) && p.bytes_done < p.bytes_total {
             return;

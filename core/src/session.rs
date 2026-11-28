@@ -1,0 +1,443 @@
+//! Whole conversations between two devices, over TLS: what the apps call.
+//!
+//! - [`serve`]: the receiving side of one connection. It handles both kinds of
+//!   visitor: a paired device sending files, or a new device asking to pair while the
+//!   pairing window is open.
+//! - [`pair`]: start pairing with a device whose pairing window is open.
+//! - [`send`]: send files to a paired device.
+//!
+//! In every case the `Hello` must carry the same fingerprint as the certificate the
+//! device proved it holds, so a device cannot claim to be someone else at the Beam
+//! layer either.
+
+use crate::frame::{bad, read_msg, write_msg, FileMeta, Message};
+use crate::pairing::confirmation_words;
+use crate::secure::{is_not_paired, BeamStream, Connect, Fingerprint, Tls};
+use crate::transfer::{self, Identity, OutgoingFile, Progress, ReceiveReport, SendReport};
+use std::io;
+use std::net::TcpStream;
+use std::path::Path;
+
+/// The device at the other end, as proved by TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub key: Fingerprint,
+    /// The name it gave in `Hello`, e.g. "Ada's itel A70".
+    pub name: String,
+}
+
+/// The receiving app's side of a conversation: where questions go to the user.
+pub trait Host {
+    /// A new device asks to pair. Show `words` and ask "Do these match your phone?"
+    fn confirm_pairing(&mut self, remote: &Remote, words: [&'static str; 4]) -> bool;
+    /// A paired device offers files. Return whether to accept.
+    fn accept_offer(&mut self, remote: &Remote, files: &[FileMeta]) -> bool;
+    /// Called after each chunk arrives.
+    fn progress(&mut self, _remote: &Remote, _p: &Progress) {}
+}
+
+/// What one [`serve`] call ended with.
+#[derive(Debug)]
+pub enum Served {
+    /// Pairing finished on both sides; the device is now in the trust store.
+    Paired(Remote),
+    /// Someone said the words did not match (or declined).
+    PairingDeclined(Remote),
+    Received(Remote, ReceiveReport),
+}
+
+/// Serve one accepted TCP connection to the end.
+pub fn serve(tls: &Tls, tcp: TcpStream, me: &Identity, inbox: &Path, host: &mut impl Host) -> io::Result<Served> {
+    let (mut s, remote) = open(tls, tls.accept(tcp), me)?;
+    let result = (|| match read_msg(&mut s)? {
+        Message::PairRequest => {
+            if !tls.pairing_open() {
+                write_msg(&mut s, &Message::PairResult { ok: false })?;
+                return Err(denied("a device asked to pair, but pairing is not open on this device"));
+            }
+            let words = confirmation_words(&tls.fingerprint().0, &remote.key.0);
+            if exchange_pair_results(&mut s, host.confirm_pairing(&remote, words))? {
+                tls.trust().add(remote.key, &remote.name)?;
+                Ok(Served::Paired(remote.clone()))
+            } else {
+                Ok(Served::PairingDeclined(remote.clone()))
+            }
+        }
+        Message::Offer { transfer_id, files } => {
+            // The pairing window lets unknown keys through the handshake, but only to pair.
+            if !tls.trust().is_trusted(&remote.key) {
+                let _ = write_msg(&mut s, &Message::Cancel { reason: "not paired".into() });
+                return Err(denied(&format!("{} tried to send files without pairing first", remote.name)));
+            }
+            // Both callbacks need the host; they never run at the same time.
+            let host = std::cell::RefCell::new(&mut *host);
+            let r = transfer::receive_offer(
+                &mut s,
+                transfer_id,
+                files,
+                inbox,
+                |f| host.borrow_mut().accept_offer(&remote, f),
+                |p| host.borrow_mut().progress(&remote, p),
+            )?;
+            Ok(Served::Received(remote.clone(), r))
+        }
+        other => Err(bad(&format!("expected PairRequest or Offer, got {other:?}"))),
+    })();
+    s.close();
+    result
+}
+
+/// Pair with a device whose pairing window is open. `confirm` shows the four words
+/// and returns the user's answer. Returns the device if both sides said yes; it is
+/// then saved in our trust store (and we in theirs).
+pub fn pair(
+    tls: &Tls,
+    tcp: TcpStream,
+    me: &Identity,
+    confirm: impl FnOnce(&Remote, [&'static str; 4]) -> bool,
+) -> io::Result<Option<Remote>> {
+    let (mut s, remote) = open(tls, tls.connect(tcp, Connect::Pairing), me).map_err(|e| {
+        if is_not_paired(&e) {
+            denied("that device is not ready to pair. Open pairing on it first (\"Pair new device\" in the app, or `beam receive --pair`), then try again")
+        } else {
+            e
+        }
+    })?;
+    let result = (|| {
+        write_msg(&mut s, &Message::PairRequest)?;
+        let words = confirmation_words(&tls.fingerprint().0, &remote.key.0);
+        let ok = exchange_pair_results(&mut s, confirm(&remote, words))?;
+        if ok {
+            tls.trust().add(remote.key, &remote.name)?;
+        }
+        Ok(ok.then(|| remote.clone()))
+    })();
+    s.close();
+    result
+}
+
+/// Send files to a paired device. Fails before anything is sent if either side
+/// does not trust the other.
+pub fn send(
+    tls: &Tls,
+    tcp: TcpStream,
+    me: &Identity,
+    transfer_id: u64,
+    files: &[OutgoingFile],
+    on_progress: impl FnMut(&Progress),
+) -> io::Result<(Remote, SendReport)> {
+    let (mut s, remote) = open(tls, tls.connect(tcp, Connect::Paired), me).map_err(|e| {
+        if is_not_paired(&e) {
+            denied("this device and that one are not paired. Pair them first")
+        } else {
+            e
+        }
+    })?;
+    let result = transfer::send(&mut s, transfer_id, files, on_progress);
+    s.close();
+    match result {
+        Ok(r) => Ok((remote, r)),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted && e.to_string() == "not paired" => {
+            Err(denied("that device no longer trusts this one. Pair them again"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Finish TLS, swap `Hello`s and check the `Hello` matches the certificate.
+fn open(tls: &Tls, conn: io::Result<(BeamStream, Fingerprint)>, me: &Identity) -> io::Result<(BeamStream, Remote)> {
+    let (mut s, key) = conn?;
+    debug_assert_eq!(me.device_id, tls.fingerprint().to_hex(), "Identity must be made with Identity::new(tls.fingerprint(), …)");
+    let peer = match transfer::handshake(&mut s, me) {
+        Ok(p) => p,
+        Err(e) => {
+            s.close();
+            return Err(e);
+        }
+    };
+    if Fingerprint::from_hex(&peer.device_id) != Some(key) {
+        s.close();
+        return Err(denied("the other device's Hello does not match its key; refusing"));
+    }
+    Ok((s, Remote { key, name: peer.device_name }))
+}
+
+/// Both sides send their own answer, then read the other's. Pairing succeeds only
+/// if both said yes.
+fn exchange_pair_results(s: &mut BeamStream, mine: bool) -> io::Result<bool> {
+    write_msg(s, &Message::PairResult { ok: mine })?;
+    match read_msg(s)? {
+        Message::PairResult { ok } => Ok(mine && ok),
+        other => Err(bad(&format!("expected PairResult, got {other:?}"))),
+    }
+}
+
+fn denied(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, msg.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secure::{DeviceKey, TrustStore};
+    use std::fs;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread;
+
+    static N: AtomicU32 = AtomicU32::new(0);
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("beam-session-{}-{tag}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    struct Device {
+        tls: Tls,
+        me: Identity,
+    }
+
+    fn device(name: &str) -> Device {
+        let tls = Tls::new(DeviceKey::generate().unwrap(), TrustStore::in_memory()).unwrap();
+        let me = Identity::new(tls.fingerprint(), name);
+        Device { tls, me }
+    }
+
+    fn trust_each_other(a: &Device, b: &Device) {
+        a.tls.trust().add(b.tls.fingerprint(), &b.me.device_name).unwrap();
+        b.tls.trust().add(a.tls.fingerprint(), &a.me.device_name).unwrap();
+    }
+
+    /// Answers every question with fixed values and remembers the words it saw.
+    struct Answers {
+        pair: bool,
+        accept: bool,
+        words: Option<[&'static str; 4]>,
+    }
+    impl Host for Answers {
+        fn confirm_pairing(&mut self, _: &Remote, words: [&'static str; 4]) -> bool {
+            self.words = Some(words);
+            self.pair
+        }
+        fn accept_offer(&mut self, _: &Remote, _: &[FileMeta]) -> bool {
+            self.accept
+        }
+    }
+
+    /// Start a one-connection server on localhost; returns its port and the result.
+    fn serve_once(pc: Device, inbox: PathBuf, answers: Answers) -> (u16, thread::JoinHandle<(io::Result<Served>, Answers)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            let mut answers = answers;
+            let (tcp, _) = listener.accept().unwrap();
+            let r = serve(&pc.tls, tcp, &pc.me, &inbox, &mut answers);
+            (r, answers)
+        });
+        (port, h)
+    }
+
+    fn one_file(dir: &Path) -> (PathBuf, Vec<u8>) {
+        let data: Vec<u8> = (0..(transfer::CHUNK_SIZE * 2 + 999)).map(|i| (i * 31 % 251) as u8).collect();
+        let p = dir.join("Lecture 7 – Thermodynamics.pdf");
+        fs::write(&p, &data).unwrap();
+        (p, data)
+    }
+
+    fn connect(port: u16) -> TcpStream {
+        TcpStream::connect(("127.0.0.1", port)).unwrap()
+    }
+
+    #[test]
+    fn paired_devices_transfer_over_tls() {
+        let (phone, pc) = (device("Ada's itel A70"), device("Ada's HP Laptop"));
+        trust_each_other(&phone, &pc);
+        let (src, inbox) = (tmpdir("src"), tmpdir("inbox"));
+        let (path, data) = one_file(&src);
+        let files = transfer::prepare(&[path]).unwrap();
+        let pc_key = pc.tls.fingerprint();
+        let (port, h) = serve_once(pc, inbox, Answers { pair: false, accept: true, words: None });
+
+        let (remote, report) = send(&phone.tls, connect(port), &phone.me, 1, &files, |_| {}).unwrap();
+        assert_eq!(remote.key, pc_key);
+        assert_eq!(remote.name, "Ada's HP Laptop");
+        assert!(!report.declined);
+
+        match h.join().unwrap().0.unwrap() {
+            Served::Received(from, r) => {
+                assert_eq!(from.key, phone.tls.fingerprint());
+                assert_eq!(fs::read(&r.saved[0]).unwrap(), data);
+            }
+            other => panic!("expected Received, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stranger_is_refused_during_the_handshake() {
+        let (stranger, pc) = (device("Unknown phone"), device("PC"));
+        // The stranger trusts the PC (say it saw a copied fingerprint), but the PC does not trust it.
+        stranger.tls.trust().add(pc.tls.fingerprint(), "PC").unwrap();
+        let (src, inbox) = (tmpdir("src"), tmpdir("inbox"));
+        let files = transfer::prepare(&[one_file(&src).0]).unwrap();
+        let (port, h) = serve_once(pc, inbox.clone(), Answers { pair: true, accept: true, words: None });
+
+        let err = send(&stranger.tls, connect(port), &stranger.me, 1, &files, |_| {}).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(h.join().unwrap().0.is_err());
+        assert_eq!(fs::read_dir(&inbox).unwrap().count(), 0, "nothing may be written");
+    }
+
+    #[test]
+    fn sender_refuses_a_receiver_it_has_not_paired_with() {
+        // The phone has paired with the real PC; an impostor at the same address has its own key.
+        let (phone, real_pc, impostor) = (device("Phone"), device("PC"), device("PC"));
+        trust_each_other(&phone, &real_pc);
+        impostor.tls.trust().add(phone.tls.fingerprint(), "Phone").unwrap();
+        let (src, inbox) = (tmpdir("src"), tmpdir("inbox"));
+        let files = transfer::prepare(&[one_file(&src).0]).unwrap();
+        let (port, h) = serve_once(impostor, inbox.clone(), Answers { pair: true, accept: true, words: None });
+
+        let err = send(&phone.tls, connect(port), &phone.me, 1, &files, |_| {}).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        let _ = h.join();
+        assert_eq!(fs::read_dir(&inbox).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn pairing_shows_the_same_words_and_then_transfers_work() {
+        let (phone, pc) = (device("Phone"), device("PC"));
+        pc.tls.set_pairing_open(true);
+        let pc_tls = pc.tls.clone();
+        let (port, h) = serve_once(pc, tmpdir("inbox"), Answers { pair: true, accept: true, words: None });
+
+        let mut phone_words = None;
+        let paired = pair(&phone.tls, connect(port), &phone.me, |remote, w| {
+            assert_eq!(remote.name, "PC");
+            phone_words = Some(w);
+            true
+        })
+        .unwrap();
+        assert_eq!(paired.map(|r| r.key), Some(pc_tls.fingerprint()));
+
+        let (served, pc_answers) = h.join().unwrap();
+        assert!(matches!(served.unwrap(), Served::Paired(r) if r.key == phone.tls.fingerprint()));
+        assert_eq!(pc_answers.words, phone_words, "both screens show the same four words");
+        assert!(phone.tls.trust().is_trusted(&pc_tls.fingerprint()));
+        assert!(pc_tls.trust().is_trusted(&phone.tls.fingerprint()));
+        assert_eq!(pc_tls.trust().get(&phone.tls.fingerprint()).unwrap().name, "Phone");
+    }
+
+    #[test]
+    fn pairing_needs_a_yes_on_both_screens() {
+        for (phone_says, pc_says) in [(true, false), (false, true)] {
+            let (phone, pc) = (device("Phone"), device("PC"));
+            pc.tls.set_pairing_open(true);
+            let pc_tls = pc.tls.clone();
+            let (port, h) = serve_once(pc, tmpdir("inbox"), Answers { pair: pc_says, accept: true, words: None });
+            let paired = pair(&phone.tls, connect(port), &phone.me, |_, _| phone_says).unwrap();
+            assert_eq!(paired, None);
+            assert!(matches!(h.join().unwrap().0.unwrap(), Served::PairingDeclined(_)));
+            assert!(phone.tls.trust().list().is_empty());
+            assert!(pc_tls.trust().list().is_empty());
+        }
+    }
+
+    #[test]
+    fn pairing_is_refused_when_the_window_is_closed() {
+        let (phone, pc) = (device("Phone"), device("PC"));
+        let (port, h) = serve_once(pc, tmpdir("inbox"), Answers { pair: true, accept: true, words: None });
+        let err = pair(&phone.tls, connect(port), &phone.me, |_, _| true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(h.join().unwrap().0.is_err());
+        assert!(phone.tls.trust().list().is_empty());
+    }
+
+    #[test]
+    fn open_pairing_window_does_not_let_strangers_send_files() {
+        let (stranger, pc) = (device("Stranger"), device("PC"));
+        pc.tls.set_pairing_open(true);
+        stranger.tls.trust().add(pc.tls.fingerprint(), "PC").unwrap();
+        let (src, inbox) = (tmpdir("src"), tmpdir("inbox"));
+        let files = transfer::prepare(&[one_file(&src).0]).unwrap();
+        let (port, h) = serve_once(pc, inbox.clone(), Answers { pair: true, accept: true, words: None });
+
+        let err = send(&stranger.tls, connect(port), &stranger.me, 1, &files, |_| {}).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert_eq!(h.join().unwrap().0.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_dir(&inbox).unwrap().count(), 0);
+    }
+
+    /// Forwards one TCP connection to `port`, keeping a copy of every byte sent.
+    fn recording_proxy(port: u16) -> (u16, thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            let (client, _) = listener.accept().unwrap();
+            let server = connect(port);
+            let (mut c2, mut s2) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            let back = thread::spawn(move || {
+                let _ = io::copy(&mut s2, &mut c2);
+                let _ = c2.shutdown(std::net::Shutdown::Write);
+            });
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 64 * 1024];
+            let (mut client, mut server) = (client, server);
+            loop {
+                match io::Read::read(&mut client, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        seen.extend_from_slice(&buf[..n]);
+                        if io::Write::write_all(&mut server, &buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = server.shutdown(std::net::Shutdown::Write);
+            let _ = back.join();
+            seen
+        });
+        (proxy_port, h)
+    }
+
+    #[test]
+    fn wire_is_tls13_and_shows_no_file_names_or_contents() {
+        let (phone, pc) = (device("Phone"), device("PC"));
+        trust_each_other(&phone, &pc);
+        let (src, inbox) = (tmpdir("src"), tmpdir("inbox"));
+        let (path, data) = one_file(&src);
+        let files = transfer::prepare(&[path]).unwrap();
+        let (port, h) = serve_once(pc, inbox, Answers { pair: false, accept: true, words: None });
+        let (proxy, wire) = recording_proxy(port);
+
+        let (mut s, _) = phone.tls.connect(connect(proxy), Connect::Paired).unwrap();
+        assert_eq!(s.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        transfer::handshake(&mut s, &phone.me).unwrap();
+        transfer::send(&mut s, 1, &files, |_| {}).unwrap();
+        s.close();
+        assert!(matches!(h.join().unwrap().0.unwrap(), Served::Received(..)));
+
+        let wire = wire.join().unwrap();
+        assert!(wire.len() > data.len(), "the whole file went through the proxy");
+        let has = |needle: &[u8]| wire.windows(needle.len()).any(|w| w == needle);
+        assert!(!has(b"Thermodynamics"), "file name visible on the wire");
+        assert!(!has(b"Phone"), "device name visible on the wire");
+        assert!(!has(&data[1000..1032]), "file contents visible on the wire");
+    }
+
+    #[test]
+    fn hello_must_match_the_certificate() {
+        let (phone, pc) = (device("Phone"), device("PC"));
+        trust_each_other(&phone, &pc);
+        let (port, h) = serve_once(pc, tmpdir("inbox"), Answers { pair: false, accept: true, words: None });
+        // A device that proves key A but claims to be device B in Hello.
+        let liar = Identity { device_id: "ab".repeat(32), device_name: "Phone".into() };
+        let (mut s, _) = phone.tls.connect(connect(port), Connect::Paired).unwrap();
+        let _ = transfer::handshake(&mut s, &liar);
+        let err = h.join().unwrap().0.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    }
+}

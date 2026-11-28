@@ -2,3 +2,4 @@
 BeamInbox/
 *.beampart
 .DS_Store
+apps/windows/src-tauri/gen/

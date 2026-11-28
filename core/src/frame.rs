@@ -7,7 +7,8 @@
 use std::io::{self, Read, Write};
 
 /// Protocol version sent in `Hello`. Bump on any breaking change.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// v2: runs inside TLS 1.3; `device_id` is the key fingerprint; adds pairing messages.
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Largest frame we will accept (a 1 MiB chunk plus headroom).
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
@@ -34,6 +35,10 @@ pub enum Message {
     FileAck { file_index: u32, ok: bool },
     Clipboard { text: String },
     Cancel { reason: String },
+    /// First message after `Hello` when a device wants to pair instead of send.
+    PairRequest,
+    /// Each side's answer to "do these four words match?". Both must say yes.
+    PairResult { ok: bool },
 }
 
 impl Message {
@@ -48,6 +53,8 @@ impl Message {
             Message::FileAck { .. } => 7,
             Message::Clipboard { .. } => 8,
             Message::Cancel { .. } => 9,
+            Message::PairRequest => 10,
+            Message::PairResult { .. } => 11,
         }
     }
 
@@ -88,6 +95,8 @@ impl Message {
             }
             Message::Clipboard { text } => put_str(&mut p, text),
             Message::Cancel { reason } => put_str(&mut p, reason),
+            Message::PairRequest => {}
+            Message::PairResult { ok } => p.push(*ok as u8),
         }
         let mut out = Vec::with_capacity(p.len() + 5);
         out.extend_from_slice(&((p.len() + 1) as u32).to_be_bytes());
@@ -124,6 +133,8 @@ impl Message {
             7 => Message::FileAck { file_index: r.u32()?, ok: r.u8()? != 0 },
             8 => Message::Clipboard { text: r.string()? },
             9 => Message::Cancel { reason: r.string()? },
+            10 => Message::PairRequest,
+            11 => Message::PairResult { ok: r.u8()? != 0 },
             t => return Err(bad(&format!("unknown message type {t}"))),
         };
         if r.pos != payload.len() {
@@ -233,6 +244,9 @@ mod tests {
         roundtrip(Message::FileAck { file_index: 3, ok: true });
         roundtrip(Message::Clipboard { text: "Meet at 4pm ✅".into() });
         roundtrip(Message::Cancel { reason: "user cancelled".into() });
+        roundtrip(Message::PairRequest);
+        roundtrip(Message::PairResult { ok: true });
+        roundtrip(Message::PairResult { ok: false });
     }
 
     #[test]
