@@ -66,6 +66,7 @@ jobs:
   android-emulator:
     name: Android app runs (emulator)
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Enable KVM
@@ -100,6 +101,7 @@ jobs:
         working-directory: apps/android
         run: gradle assembleDebug -PwithEmulatorAbi
       - name: Pair and receive in the emulator
+        timeout-minutes: 25
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -107,4 +109,4 @@ jobs:
           target: google_apis
           disable-animations: true
           emulator-options: -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect
-          script: bash .github/scripts/android-smoke.sh
+          script: timeout 600 bash .github/scripts/android-smoke.sh

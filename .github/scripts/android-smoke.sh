@@ -3,6 +3,11 @@
 # CLI (playing the PC) by typing the host's address, then has the "PC" send a file
 # and checks it lands in Downloads/Beam. Prints the screen's text at every step.
 set -uo pipefail
+# Every adb call gets a time limit, so a hang becomes a readable failure.
+adb() { timeout 60 command adb "$@"; }
+echo "SMOKE: starting at $(date -u +%T)"
+command adb devices -l
+command adb shell getprop sys.boot_completed
 APK=$(ls apps/android/app/build/outputs/apk/debug/*universal*.apk | head -1)
 BEAM=./target/release/beam
 PKG=app.beam.android
@@ -55,6 +60,7 @@ adb logcat -c
 
 # The "PC": answers yes to pairing and accepts files.
 mkdir -p /tmp/pc-inbox
+echo "SMOKE: starting the PC side"
 yes y | $BEAM --home /tmp/pc receive --pair --yes --port 47900 --dir /tmp/pc-inbox > /tmp/pc.log 2>&1 &
 
 adb shell am start -n $PKG/.MainActivity || fail "launch"
@@ -87,7 +93,7 @@ SEND=$!
 sleep 8
 screen "incoming offer"
 tap "Accept" || fail "no Accept button for the incoming file"
-wait $SEND; tr '\r' '\n' < /tmp/pc-send.log | tail -3
+( sleep 120; kill $SEND 2>/dev/null ) & wait $SEND; tr '\r' '\n' < /tmp/pc-send.log | tail -3
 sleep 3
 screen "after receiving"
 adb shell ls -l /sdcard/Download/Beam/ || true
