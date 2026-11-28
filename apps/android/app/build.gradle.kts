@@ -4,6 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val abis = listOf("armeabi-v7a", "arm64-v8a") + if (project.hasProperty("withEmulatorAbi")) listOf("x86_64") else emptyList()
+
 android {
     namespace = "app.beam.android"
     compileSdk = 36
@@ -17,8 +19,9 @@ android {
         versionName = "0.1.0"
         ndk {
             // 32-bit for Android Go phones (they often run a 32-bit system even on
-            // 64-bit chips), 64-bit for everything else.
-            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+            // 64-bit chips), 64-bit for everything else. CI adds x86_64 to run the
+            // app in an emulator (`-PwithEmulatorAbi`).
+            abiFilters += abis
         }
     }
 
@@ -49,7 +52,7 @@ android {
         abi {
             isEnable = true
             reset()
-            include("armeabi-v7a", "arm64-v8a")
+            include(*abis.toTypedArray())
             isUniversalApk = true
         }
     }
