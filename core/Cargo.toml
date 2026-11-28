@@ -1,0 +1,11 @@
+[package]
+name = "beam-core"
+description = "Beam's shared protocol engine: framing, pairing, discovery and resumable file transfer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No dependencies yet on purpose: the engine is plain std Rust so it builds anywhere,
+# including the Android NDK and the Windows (Tauri) app. TLS (rustls) is added in the
+# next milestone as a wrapper around the same Read + Write streams.
+[dependencies]

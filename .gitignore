@@ -1,0 +1,4 @@
+/target
+BeamInbox/
+*.beampart
+.DS_Store

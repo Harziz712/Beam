@@ -1,0 +1,9 @@
+[package]
+name = "beam"
+description = "Command-line Beam: send and receive files between computers to test the protocol."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+beam-core = { path = "../core" }
