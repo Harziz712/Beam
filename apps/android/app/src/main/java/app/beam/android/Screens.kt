@@ -259,7 +259,14 @@ private fun DeviceCard(device: Device, others: List<Device>, onSwitch: (Device) 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(7.dp).clip(CircleShape).background(if (device.nearby) Ok else Color(0xFF6E7683)))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (device.nearby) "On this network · no data used" else "Not on this network", color = Muted, fontSize = 12.sp)
+                    Text(
+                        when {
+                            device.nearby -> "On this network · no data used"
+                            device.address != null -> "Not seen on this network just now"
+                            else -> "Not on this network"
+                        },
+                        color = Muted, fontSize = 12.sp,
+                    )
                 }
             }
             Box {
@@ -286,21 +293,23 @@ private fun DeviceCard(device: Device, others: List<Device>, onSwitch: (Device) 
 
 @Composable
 private fun SendCard(device: Device, onPicked: (List<Uri>) -> Unit) {
+    // Discovery can be blocked on some routers; a PC paired by IP is still worth trying.
+    val canSend = device.nearby || device.address != null
     val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { onPicked(it) }
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { onPicked(it) }
-    Panel(highlight = device.nearby) {
+    Panel(highlight = canSend) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Send to ${device.name}", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = Text1)
             Text(
-                if (device.nearby) "Photos, videos and files. Straight to your PC, no data used."
+                if (canSend) "Photos, videos and files. Straight to your PC, no data used."
                 else "Open Beam on your PC, on the same Wi-Fi or this phone's hotspot.",
                 color = Muted, fontSize = 13.sp,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                BigButton("Photos", Modifier.weight(1f), enabled = device.nearby) {
+                BigButton("Photos", Modifier.weight(1f), enabled = canSend) {
                     photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                 }
-                BigButton("Files", Modifier.weight(1f), enabled = device.nearby) { files.launch(arrayOf("*/*")) }
+                BigButton("Files", Modifier.weight(1f), enabled = canSend) { files.launch(arrayOf("*/*")) }
             }
         }
     }
@@ -485,10 +494,10 @@ private fun ShareDialog(count: Int, devices: List<Device>, onPick: (Device) -> U
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Bg)
-                            .clickable(enabled = d.nearby) { onPick(d) }.padding(14.dp),
+                            .clickable(enabled = d.nearby || d.address != null) { onPick(d) }.padding(14.dp),
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text(d.name, color = if (d.nearby) Text1 else Muted, fontWeight = FontWeight.SemiBold)
+                            Text(d.name, color = if (d.nearby || d.address != null) Text1 else Muted, fontWeight = FontWeight.SemiBold)
                             Text(if (d.nearby) "On this network" else "Not on this network", color = Muted, fontSize = 12.sp)
                         }
                     }

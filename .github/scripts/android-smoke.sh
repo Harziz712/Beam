@@ -6,6 +6,8 @@ set -uo pipefail
 # Every adb call gets a time limit, so a hang becomes a readable failure.
 ADB_BIN=$(command -v adb)
 adb() { timeout 60 "$ADB_BIN" "$@"; }
+# Stop the background "PC" and timers on exit, or the CI step waits on them forever.
+trap 'kill $(jobs -p) 2>/dev/null; pkill -f "beam --home" 2>/dev/null; true' EXIT
 echo "SMOKE: starting at $(date -u +%T)"
 command adb devices -l
 command adb shell getprop sys.boot_completed
@@ -62,7 +64,7 @@ adb logcat -c
 # The "PC": answers yes to pairing and accepts files.
 mkdir -p /tmp/pc-inbox
 echo "SMOKE: starting the PC side"
-yes y | $BEAM --home /tmp/pc receive --pair --yes --port 47900 --dir /tmp/pc-inbox > /tmp/pc.log 2>&1 &
+yes y 2>/dev/null | $BEAM --home /tmp/pc receive --pair --yes --port 47900 --dir /tmp/pc-inbox > /tmp/pc.log 2>&1 &
 
 adb shell am start -n $PKG/.MainActivity || fail "launch"
 sleep 10
@@ -94,7 +96,7 @@ SEND=$!
 sleep 8
 screen "incoming offer"
 tap "Accept" || fail "no Accept button for the incoming file"
-( sleep 120; kill $SEND 2>/dev/null ) & wait $SEND; tr '\r' '\n' < /tmp/pc-send.log | tail -3
+( sleep 120; kill $SEND 2>/dev/null ) >/dev/null 2>&1 & wait $SEND; tr '\r' '\n' < /tmp/pc-send.log | tail -3
 sleep 3
 screen "after receiving"
 adb shell ls -l /sdcard/Download/Beam/ || true
@@ -105,4 +107,21 @@ REMOTE=$(adb shell sha256sum "'/sdcard/Download/Beam/Lecture 7 – Thermodynamic
 [ "$LOCAL" = "$REMOTE" ] || fail "received file differs"
 echo "RECEIVED OK: identical, saved in Downloads/Beam"
 adb shell pidof $PKG >/dev/null || fail "app died"
+
+# Phone → PC through "Share → Beam": share the file we just received back to the PC.
+# It's in Downloads, owned by Beam, so Beam can open it like any shared file.
+ID=$(adb shell content query --uri content://media/external/downloads --projection _id:_display_name \
+      | tr -d '\r' | grep "Lecture 7" | sed -E 's/.*_id=([0-9]+).*/\1/' | head -1)
+[ -n "$ID" ] || fail "received file not found in MediaStore"
+adb shell am start -a android.intent.action.SEND -t application/pdf \
+  --eu android.intent.extra.STREAM "content://media/external/downloads/$ID" -n $PKG/.MainActivity
+sleep 4
+screen "share sheet"
+grep -q "Send 1 item to" /tmp/ui.xml || fail "share dialog not shown"
+tap "This computer" || fail "PC not offered in the share dialog"
+for i in $(seq 1 20); do [ -f "/tmp/pc-inbox/Lecture 7 – Thermodynamics.pdf" ] && grep -q "Saved" /tmp/pc.log && break; sleep 1; done
+screen "after sharing"
+BACK=$(sha256sum "/tmp/pc-inbox/Lecture 7 – Thermodynamics.pdf" 2>/dev/null | cut -c1-64)
+[ "$BACK" = "$LOCAL" ] || { cat /tmp/pc.log; fail "phone → PC file missing or different"; }
+echo "SENT OK: phone → PC through Share → Beam, identical"
 echo "SMOKE TEST PASSED"
