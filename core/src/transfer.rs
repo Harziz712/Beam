@@ -19,11 +19,18 @@ use std::path::{Path, PathBuf};
 /// Bytes per `Chunk` message.
 pub const CHUNK_SIZE: usize = 1024 * 1024;
 
-/// Who we are, sent in `Hello`.
+/// Who we are, sent in `Hello`. Over TLS, `device_id` is our key fingerprint
+/// in hex ([`Identity::new`]), and the other side checks it against our certificate.
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub device_id: String,
     pub device_name: String,
+}
+
+impl Identity {
+    pub fn new(fingerprint: crate::secure::Fingerprint, device_name: impl Into<String>) -> Identity {
+        Identity { device_id: fingerprint.to_hex(), device_name: device_name.into() }
+    }
 }
 
 /// What we learned about the other device.
@@ -158,12 +165,26 @@ pub fn receive<S: Read + Write>(
     s: &mut S,
     dir: &Path,
     decide: impl FnOnce(&[FileMeta]) -> bool,
-    mut on_progress: impl FnMut(&Progress),
+    on_progress: impl FnMut(&Progress),
 ) -> io::Result<ReceiveReport> {
     let (transfer_id, files) = match read_msg(s)? {
         Message::Offer { transfer_id, files } => (transfer_id, files),
         other => return Err(bad(&format!("expected Offer, got {other:?}"))),
     };
+    receive_offer(s, transfer_id, files, dir, decide, on_progress)
+}
+
+/// Like [`receive`], for when the `Offer` has already been read (see
+/// [`crate::session::serve`], which reads the first message to decide between
+/// pairing and receiving).
+pub fn receive_offer<S: Read + Write>(
+    s: &mut S,
+    transfer_id: u64,
+    files: Vec<FileMeta>,
+    dir: &Path,
+    decide: impl FnOnce(&[FileMeta]) -> bool,
+    mut on_progress: impl FnMut(&Progress),
+) -> io::Result<ReceiveReport> {
     if !decide(&files) {
         write_msg(s, &Message::Decline { transfer_id })?;
         return Ok(ReceiveReport { declined: true, ..Default::default() });

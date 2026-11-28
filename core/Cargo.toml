@@ -1,11 +1,14 @@
 [package]
 name = "beam-core"
-description = "Beam's shared protocol engine: framing, pairing, discovery and resumable file transfer."
+description = "Beam's shared protocol engine: framing, pairing, discovery, TLS and resumable file transfer."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# No dependencies yet on purpose: the engine is plain std Rust so it builds anywhere,
-# including the Android NDK and the Windows (Tauri) app. TLS (rustls) is added in the
-# next milestone as a wrapper around the same Read + Write streams.
+# Crypto uses `ring` rather than rustls' default aws-lc-rs: ring builds with just a
+# C compiler on Windows (MSVC) and the Android NDK, with no CMake or NASM needed.
+# TLS 1.2 is compiled out; Beam speaks TLS 1.3 only.
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
