@@ -4,7 +4,8 @@
 # and checks it lands in Downloads/Beam. Prints the screen's text at every step.
 set -uo pipefail
 # Every adb call gets a time limit, so a hang becomes a readable failure.
-adb() { timeout 60 command adb "$@"; }
+ADB_BIN=$(command -v adb)
+adb() { timeout 60 "$ADB_BIN" "$@"; }
 echo "SMOKE: starting at $(date -u +%T)"
 command adb devices -l
 command adb shell getprop sys.boot_completed
