@@ -498,7 +498,14 @@ private fun ShareDialog(count: Int, devices: List<Device>, onPick: (Device) -> U
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(d.name, color = if (d.nearby || d.address != null) Text1 else Muted, fontWeight = FontWeight.SemiBold)
-                            Text(if (d.nearby) "On this network" else "Not on this network", color = Muted, fontSize = 12.sp)
+                            Text(
+                                when {
+                                    d.nearby -> "On this network"
+                                    d.address != null -> "Not seen on this network just now"
+                                    else -> "Not on this network"
+                                },
+                                color = Muted, fontSize = 12.sp,
+                            )
                         }
                     }
                 }

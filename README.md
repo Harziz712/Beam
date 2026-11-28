@@ -54,6 +54,8 @@ cargo test
 
 You should see `test result: ok. 27 passed` (the engine) and `3 passed` (two devices pairing and sending through `beam-node`). These include real TLS connections on your PC: paired devices transferring, strangers refused during the handshake, an impostor PC refused by the phone, pairing needing a "yes" on both screens, and a check that file names and contents never appear unencrypted on the wire.
 
+Every push also builds the Android APK on GitHub and runs it in an Android emulator: the app pairs with the CLI (playing the PC), receives a file into Downloads/Beam, and shares it back to the PC through "Share → Beam", checking both copies are identical.
+
 ## Run the Windows app
 
 ```powershell
