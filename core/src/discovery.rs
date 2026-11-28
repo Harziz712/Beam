@@ -76,10 +76,49 @@ impl Announce {
 
 /// Send one announcement to the LAN broadcast address.
 pub fn announce(a: &Announce) -> io::Result<()> {
+    let packet = a.encode();
     let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     sock.set_broadcast(true)?;
-    sock.send_to(&a.encode(), SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT))?;
-    Ok(())
+    let first = sock.send_to(&packet, SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+    // 255.255.255.255 leaves through the default route only. On a phone sharing its
+    // hotspot that is mobile data, so the PC on the hotspot would never hear it.
+    // Also send to each local network's own broadcast address.
+    let mut any = first.is_ok();
+    for (ip, broadcast) in lan_interfaces() {
+        if let Ok(s) = UdpSocket::bind((ip, 0)) {
+            if s.set_broadcast(true).is_ok() && s.send_to(&packet, SocketAddrV4::new(broadcast, DISCOVERY_PORT)).is_ok() {
+                any = true;
+            }
+        }
+    }
+    if any {
+        Ok(())
+    } else {
+        first.map(|_| ())
+    }
+}
+
+/// Each IPv4 address on this device that is on a local network, with that
+/// network's broadcast address. Loopback and point-to-point links (VPNs, mobile
+/// data) are left out.
+pub fn lan_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else { return Vec::new() };
+    let mut out = Vec::new();
+    for i in ifaces {
+        if i.is_p2p {
+            continue;
+        }
+        if let if_addrs::IfAddr::V4(v4) = &i.addr {
+            if v4.ip.is_loopback() || v4.ip.is_link_local() || !v4.ip.is_private() {
+                continue;
+            }
+            let broadcast = v4.broadcast.unwrap_or_else(|| Ipv4Addr::from(u32::from(v4.ip) | !u32::from(v4.netmask)));
+            if !out.iter().any(|(ip, _)| *ip == v4.ip) {
+                out.push((v4.ip, broadcast));
+            }
+        }
+    }
+    out
 }
 
 /// Listen on `port` for `wait`, returning each distinct device heard (latest packet wins).
