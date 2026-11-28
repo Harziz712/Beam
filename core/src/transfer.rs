@@ -74,6 +74,43 @@ pub fn handshake<S: Read + Write>(s: &mut S, me: &Identity) -> io::Result<Peer> 
 pub struct OutgoingFile {
     pub path: PathBuf,
     pub meta: FileMeta,
+    /// Already-open file to read instead of opening `path` (see [`Source::Open`]).
+    pub open: Option<std::sync::Arc<File>>,
+}
+
+/// Something to send.
+#[derive(Debug)]
+pub enum Source {
+    /// A file on disk, sent under its own file name.
+    Path(PathBuf),
+    /// A file someone else opened for us, sent as `name`. Android uses this: a
+    /// picked photo or document arrives as an open descriptor from the system, and
+    /// reopening it by path can be refused.
+    Open { file: File, name: String },
+}
+
+/// Hash every source, ready to [`send`]. Done before connecting so the offer is instant.
+pub fn prepare_sources(sources: Vec<Source>) -> io::Result<Vec<OutgoingFile>> {
+    sources
+        .into_iter()
+        .map(|src| match src {
+            Source::Path(p) => prepare(std::slice::from_ref(&p)).map(|mut v| v.remove(0)),
+            Source::Open { file, name } => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return Err(bad("a picked file has no usable name"));
+                }
+                let mut f = &file;
+                f.seek(SeekFrom::Start(0))?;
+                let (size, sha256) = hash_reader(&mut f)?;
+                Ok(OutgoingFile {
+                    path: PathBuf::from(format!("<open file {name}>")),
+                    meta: FileMeta { name, size, sha256 },
+                    open: Some(std::sync::Arc::new(file)),
+                })
+            }
+        })
+        .collect()
 }
 
 /// Read and hash each file. Done before connecting so the offer is instant.
@@ -87,7 +124,7 @@ pub fn prepare(paths: &[PathBuf]) -> io::Result<Vec<OutgoingFile>> {
                 .ok_or_else(|| bad(&format!("{} has no usable file name", p.display())))?
                 .to_string();
             let (size, sha256) = hash_file(p)?;
-            Ok(OutgoingFile { path: p.clone(), meta: FileMeta { name, size, sha256 } })
+            Ok(OutgoingFile { path: p.clone(), meta: FileMeta { name, size, sha256 }, open: None })
         })
         .collect()
 }
@@ -124,7 +161,10 @@ pub fn send<S: Read + Write>(
         let start = offsets[i].min(f.meta.size);
         report.bytes_skipped += start;
         done += start;
-        let mut file = File::open(&f.path)?;
+        let mut file = match &f.open {
+            Some(open) => open.try_clone()?,
+            None => File::open(&f.path)?,
+        };
         file.seek(SeekFrom::Start(start))?;
         let mut offset = start;
         while offset < f.meta.size {
@@ -248,7 +288,10 @@ pub fn receive_offer<S: Read + Write>(
 // ---------------------------------------------------------------- helpers
 
 fn hash_file(p: &Path) -> io::Result<(u64, [u8; 32])> {
-    let mut f = File::open(p)?;
+    hash_reader(&mut File::open(p)?)
+}
+
+fn hash_reader(f: &mut impl Read) -> io::Result<(u64, [u8; 32])> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut size = 0u64;
@@ -407,6 +450,23 @@ mod tests {
                 (p, data)
             })
             .collect()
+    }
+
+    #[test]
+    fn sends_an_already_open_file_under_its_given_name() {
+        let src = std::env::temp_dir().join(format!("beam-open-{}", std::process::id()));
+        fs::write(&src, b"opened elsewhere").unwrap();
+        let file = File::open(&src).unwrap();
+        let prepared = prepare_sources(vec![Source::Open { file, name: "IMG_2041.jpg".into() }]).unwrap();
+        fs::remove_file(&src).unwrap(); // gone by path: only the open file is left
+        assert_eq!(prepared[0].meta.name, "IMG_2041.jpg");
+        assert_eq!(prepared[0].meta.size, 16);
+        let mut wire = Vec::new();
+        let f = &prepared[0];
+        let mut file = f.open.as_ref().unwrap().try_clone().unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut wire).unwrap();
+        assert_eq!(wire, b"opened elsewhere");
     }
 
     #[test]

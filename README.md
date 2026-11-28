@@ -2,15 +2,35 @@
 
 Your Android phone and Windows PC, one device. Files, clipboard, OTPs and laptop control, offline, on any Android.
 
-## What's here (milestone 2: encryption and the Windows app)
+## What's here (milestone 3: the Android app)
 
 | Folder | What it is |
 | --- | --- |
-| `core/` | `beam-core`, the engine shared by the Windows app and (through JNI) the Android app: wire format, TLS 1.3 pinned to paired keys, pairing words, LAN discovery, resumable file transfer with SHA-256 checks |
-| `cli/` | `beam`, a command-line tool for testing pairing and transfers between machines |
+| `core/` | `beam-core`, the protocol engine: wire format, TLS 1.3 pinned to paired keys, pairing words, LAN discovery, resumable file transfer with SHA-256 checks |
+| `node/` | `beam-node`, a running device on top of the engine: pairing window, nearby devices, questions for the user, sending and receiving. Both apps use it, so they behave the same |
 | `apps/windows/` | Beam for Windows, a Tauri 2 tray app: pair a phone, drop files to send, accept incoming files |
+| `apps/android/` | Beam for Android: Kotlin + Jetpack Compose screens over the same Rust engine (`apps/android/rust`, loaded through JNI) |
+| `cli/` | `beam`, a command-line tool for testing pairing and transfers between machines |
 
-Coming next: the Android app (Kotlin + Jetpack Compose, calling `beam-core` through JNI). Until then the CLI stands in for the phone when testing.
+## Install Beam on your phone (itel A70 or any Android 8+)
+
+GitHub builds the app every time the code changes.
+
+1. On your phone, open the latest successful run on the repo's **Actions** tab (CI workflow), scroll to **Artifacts**, and download **beam-android-apk**. You need to be signed in to GitHub. It's a zip; open it in Files.
+2. Inside are three APKs. Tap **app-armeabi-v7a-debug.apk** (right for the itel A70 and other Android Go phones; if it says "App not installed", use **app-universal-debug.apk**, which works on every phone).
+3. Android asks to allow installing from Files (or Chrome): turn on **Allow from this source**, go back, tap **Install**.
+4. Open Beam. Allow notifications. On the "Let Beam run in the background" card, tap **Open battery settings**, find Beam and choose **Don't optimise** (itel phones close background apps aggressively; without this your PC can't reach the phone when the screen is off).
+
+Each new test build installs over the old one and keeps your pairing.
+
+## Pair your phone and PC
+
+1. Phone and PC on the same Wi-Fi, or the PC connected to the phone's hotspot. No mobile data is used either way.
+2. On the PC, open Beam and click **Pair a phone**.
+3. On the phone, your PC appears under **Pair with your PC**: tap **Pair**. (If it doesn't appear, type the IP address Beam on the PC shows under **Pair a new device**.)
+4. Both screens show four words. If they match, confirm on both.
+
+Then: **Photos** or **Files** on the phone sends to the PC (`Downloads\Beam`); **Send files** or drag-and-drop on the PC sends to the phone (Downloads › Beam). You can also share straight to Beam from Gallery, WhatsApp or Files.
 
 **Every connection is encrypted.** Devices pair once by comparing four words; after that, each refuses any device whose key it hasn't paired with, before a single file byte moves.
 
@@ -32,7 +52,9 @@ Windows 10 and 11 already include WebView2, which the app uses to draw its windo
 cargo test
 ```
 
-You should see `test result: ok. 26 passed`. These include real TLS connections on your PC: paired devices transferring, strangers refused during the handshake, an impostor PC refused by the phone, pairing needing a "yes" on both screens, and a check that file names and contents never appear unencrypted on the wire.
+You should see `test result: ok. 27 passed` (the engine) and `3 passed` (two devices pairing and sending through `beam-node`). These include real TLS connections on your PC: paired devices transferring, strangers refused during the handshake, an impostor PC refused by the phone, pairing needing a "yes" on both screens, and a check that file names and contents never appear unencrypted on the wire.
+
+Every push also builds the Android APK on GitHub and runs it in an Android emulator: the app pairs with the CLI (playing the PC), receives a file into Downloads/Beam, and shares it back to the PC through "Share → Beam", checking both copies are identical.
 
 ## Run the Windows app
 

@@ -85,6 +85,9 @@ function render() {
   if (!state) return;
   $("me").textContent = `${state.me} · ${state.short}`;
   $("pairing-me").textContent = state.me;
+  $("pairing-ip").textContent = state.addresses && state.addresses.length
+    ? `If the phone can't see this PC, type ${state.addresses.join(" or ")} on the phone.`
+    : "";
   $("inbox").textContent = state.inbox;
   $("listening").textContent = state.listen_error ? "Not receiving" : `Receiving on port ${state.port}`;
   $("alert").hidden = !state.listen_error;
