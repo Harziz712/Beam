@@ -84,7 +84,7 @@ adb install -r "$APK" || fail "install"
 adb shell pm grant $PKG android.permission.POST_NOTIFICATIONS || true
 adb shell dumpsys deviceidle whitelist +$PKG >/dev/null || true   # hides the battery card
 # Test switch (debug builds only): let Grab take the test server's links.
-adb shell run-as $PKG sh -c 'mkdir -p files && touch files/grab-any-link' || fail "couldn't set the grab test switch"
+adb shell "run-as $PKG mkdir -p files" && adb shell "run-as $PKG touch files/grab-any-link" || fail "couldn't set the grab test switch"
 
 # A pretend video site on this machine (10.0.2.2 from inside the emulator).
 mkdir -p /tmp/site
