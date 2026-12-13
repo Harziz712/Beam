@@ -170,9 +170,13 @@ echo "SENT OK: phone → PC through Share → Beam, identical"
 
 # ---------------------------------------------------------------- Grab on the phone
 screen "before grab"
-tap "Grab" || fail "no Grab tab"
-sleep 2
-screen "grab tab"
+for try in 1 2 3 4 5; do
+  tap "Grab" || fail "no Grab tab"
+  sleep 2
+  screen "grab tab"
+  grep -q 'text="Paste"' /tmp/ui.xml && break
+done
+grep -q 'text="Paste"' /tmp/ui.xml || fail "the Grab tab didn't open"
 tap_class android.widget.EditText || fail "no link field on the Grab tab"
 adb shell input text "http://10.0.2.2:8799/clip.mp4"
 adb shell input keyevent 66
