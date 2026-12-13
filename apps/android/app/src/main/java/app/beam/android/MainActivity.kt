@@ -17,6 +17,8 @@ import androidx.core.content.IntentCompat
 class MainActivity : ComponentActivity() {
     /** Files shared into Beam from another app, waiting for the user to pick a device. */
     val sharedUris = mutableStateOf<List<Uri>>(emptyList())
+    /** A video link shared into Beam (Instagram → Share → Beam): opens Grab. */
+    val sharedLink = mutableStateOf<String?>(null)
 
     private val askPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         // Beam works without them; notifications and (on Android 8–9) saving to Downloads just stay off.
@@ -62,6 +64,11 @@ class MainActivity : ComponentActivity() {
 
     private fun takeShare(intent: Intent?) {
         intent ?: return
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (intent.action == Intent.ACTION_SEND && text != null && !intent.hasExtra(Intent.EXTRA_STREAM)) {
+            sharedLink.value = text
+            return
+        }
         val uris: List<Uri> = when (intent.action) {
             Intent.ACTION_SEND -> listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
             Intent.ACTION_SEND_MULTIPLE -> IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()

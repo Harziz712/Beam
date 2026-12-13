@@ -16,7 +16,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install yt-dlp (for the Grab tests)
+        if: runner.os == 'Linux'
+        run: pipx install yt-dlp && yt-dlp --version
       - run: cargo test
+      - name: Grab installs the real yt-dlp from GitHub and uses it
+        run: cargo test -p beam-grab -- --ignored
       - run: cargo build --release -p beam
 
   windows-app:
@@ -105,6 +110,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
+      - name: Install yt-dlp (the "laptop" CLI grabs with it)
+        run: pipx install yt-dlp && yt-dlp --version
       - name: Build the engine for the emulator, and the desktop CLI
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
@@ -127,4 +134,4 @@ jobs:
           disable-animations: true
           disk-size: 2048M
           emulator-options: -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect
-          script: timeout 600 bash .github/scripts/android-smoke.sh
+          script: timeout 1000 bash .github/scripts/android-smoke.sh

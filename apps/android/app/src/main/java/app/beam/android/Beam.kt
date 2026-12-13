@@ -77,7 +77,8 @@ object Beam : BeamListener {
         app = context.applicationContext
         val data = File(app.filesDir, "beam").apply { mkdirs() }
         val inbox = (app.getExternalFilesDir("incoming") ?: File(app.filesDir, "incoming")).apply { mkdirs() }
-        val error = BeamCore.start(data.path, inbox.path, deviceName(), this)
+        Grab.attach(app)
+        val error = BeamCore.start(data.path, inbox.path, deviceName(), this, Grab.anyLinkAllowed(app))
         if (error == null) {
             started = true
             refresh()
@@ -154,6 +155,7 @@ object Beam : BeamListener {
                     transfer.value = t
                     Notifications.progress(app, t)
                 }
+                "grab" -> Grab.onEngineEvent(JSONObject(json))
                 "finished" -> {
                     val o = JSONObject(json)
                     val f = Finished(o.getBoolean("ok"), o.getString("message"))
@@ -175,9 +177,13 @@ object Beam : BeamListener {
         }
     }
 
-    /** Move a received file into Downloads/Beam so the user finds it in Files and Gallery. */
-    override fun onFileReceived(path: String): String {
+    /**
+     * Move a received file into Downloads/Beam so the user finds it in Files, or a
+     * grabbed video into the Gallery (Movies/Beam).
+     */
+    override fun onFileReceived(path: String, grabbed: Boolean): String {
         val src = File(path)
+        if (grabbed) return try { Grab.saveToGallery(app, src) } catch (_: Exception) { path }
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {

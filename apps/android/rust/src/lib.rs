@@ -111,7 +111,8 @@ fn guard<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 
 // --------------------------------------------------------------- functions
 
-/// `start(dataDir, inbox, deviceName, listener): String?`. Safe to call again; later calls do nothing.
+/// `start(dataDir, inbox, deviceName, listener, grabAnyLink): String?`. Safe to call
+/// again; later calls do nothing. `grabAnyLink` is a test switch (debug builds only).
 #[no_mangle]
 pub extern "system" fn Java_app_beam_android_BeamCore_start<'l>(
     mut env: JNIEnv<'l>,
@@ -120,6 +121,7 @@ pub extern "system" fn Java_app_beam_android_BeamCore_start<'l>(
     inbox: JString<'l>,
     device_name: JString<'l>,
     listener: JObject<'l>,
+    grab_any_link: jboolean,
 ) -> jstring {
     let r = (|| {
         if NODE.get().is_some() {
@@ -131,7 +133,8 @@ pub extern "system" fn Java_app_beam_android_BeamCore_start<'l>(
         let vm = env.get_java_vm().map_err(|e| e.to_string())?;
         let listener = env.new_global_ref(listener).map_err(|e| e.to_string())?;
         guard(|| {
-            let cfg = Config::new(PathBuf::from(data_dir), PathBuf::from(inbox), name, Platform::Android);
+            let mut cfg = Config::new(PathBuf::from(data_dir), PathBuf::from(inbox), name, Platform::Android);
+            cfg.grab_any_link = grab_any_link == JNI_TRUE;
             let node = Node::start(cfg, std::sync::Arc::new(KotlinUi { vm, listener })).map_err(|e| format!("Beam couldn't start: {e}"))?;
             let _ = NODE.set(node);
             Ok(())

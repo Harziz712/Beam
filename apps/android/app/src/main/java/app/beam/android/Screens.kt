@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -76,17 +77,17 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
 // Colours from the design canvas ("Phone · Home").
-private val Bg = Color(0xFF0F1216)
-private val Card = Color(0xFF161A20)
-private val Line = Color(0xFF23272F)
-private val Line2 = Color(0xFF343A45)
-private val Text1 = Color(0xFFF2F4F7)
-private val Muted = Color(0xFFA8AFB9)
-private val Amber = Color(0xFFFDAE20)
-private val AmberBg = Color(0xFF1E1810)
-private val Ink = Color(0xFF0B0D10)
-private val Ok = Color(0xFF3DDC97)
-private val Bad = Color(0xFFFF8A7A)
+internal val Bg = Color(0xFF0F1216)
+internal val Card = Color(0xFF161A20)
+internal val Line = Color(0xFF23272F)
+internal val Line2 = Color(0xFF343A45)
+internal val Text1 = Color(0xFFF2F4F7)
+internal val Muted = Color(0xFFA8AFB9)
+internal val Amber = Color(0xFFFDAE20)
+internal val AmberBg = Color(0xFF1E1810)
+internal val Ink = Color(0xFF0B0D10)
+internal val Ok = Color(0xFF3DDC97)
+internal val Bad = Color(0xFFFF8A7A)
 
 private val Scheme = darkColorScheme(
     primary = Amber, onPrimary = Ink, background = Bg, onBackground = Text1,
@@ -106,6 +107,9 @@ fun BeamApp(activity: MainActivity) {
         val context = LocalContext.current
         var pairingWanted by rememberSaveable { mutableStateOf(false) }
         var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+        var tab by rememberSaveable { mutableStateOf("home") }
+        val sharedLink by activity.sharedLink
+        LaunchedEffect(sharedLink) { if (sharedLink != null) tab = "grab" }
 
         LaunchedEffect(Unit) {
             Beam.messages.collect { f ->
@@ -121,7 +125,22 @@ fun BeamApp(activity: MainActivity) {
         val device = state.paired.firstOrNull { it.id == selectedId }
             ?: state.paired.firstOrNull { it.nearby } ?: state.paired.firstOrNull()
 
-        Scaffold(containerColor = Bg, snackbarHost = { SnackbarHost(snackbar) }) { pad ->
+        Scaffold(
+            containerColor = Bg,
+            snackbarHost = { SnackbarHost(snackbar) },
+            bottomBar = { BottomTabs(tab) { tab = it } },
+        ) { pad ->
+            if (tab == "grab") {
+                Box(Modifier.fillMaxSize().padding(pad)) {
+                    GrabScreen(
+                        laptop = state.paired.firstOrNull { it.nearby } ?: state.paired.firstOrNull { it.address != null },
+                        incoming = sharedLink,
+                        onIncomingTaken = { activity.sharedLink.value = null },
+                        onBeam = { id, uri -> say(Beam.send(context, id, listOf(uri))) },
+                    )
+                }
+                return@Scaffold
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize().padding(pad),
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
@@ -184,6 +203,28 @@ fun BeamApp(activity: MainActivity) {
 }
 
 // ------------------------------------------------------------------ pieces
+
+@Composable
+private fun BottomTabs(tab: String, onPick: (String) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().background(Color(0xFF0E1014)).border(1.dp, Color(0xFF1C2027))
+            .navigationBarsPadding().height(64.dp),
+    ) {
+        listOf(Triple("home", "Home", R.drawable.ic_tab_home), Triple("grab", "Grab", R.drawable.ic_tab_grab)).forEach { (key, label, icon) ->
+            val on = tab == key
+            Column(
+                Modifier.weight(1f).fillMaxSize().clickable { onPick(key) }.semantics { contentDescription = label },
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
+            ) {
+                Image(
+                    painterResource(icon), contentDescription = null, modifier = Modifier.size(22.dp),
+                    colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(if (on) Amber else Color(0xFF8A929E)),
+                )
+                Text(label, fontSize = 11.5.sp, color = if (on) Amber else Color(0xFF8A929E), fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
+            }
+        }
+    }
+}
 
 @Composable
 private fun TopBar(state: BeamState) {
