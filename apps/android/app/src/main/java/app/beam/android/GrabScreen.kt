@@ -18,7 +18,10 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -328,6 +331,7 @@ private fun IdleHint(g: GrabUi, clip: Pair<String, String>?, laptop: Device?, on
 
 private fun articleFor(word: String) = if (word.firstOrNull()?.lowercaseChar() in listOf('a', 'e', 'i', 'o', 'u') || word == "X") "an" else "a"
 
+@OptIn(ExperimentalFoundationApi::class)
 /** Particles gather into the card, the card is revealed, the ring charges, then it dives into the Gallery. */
 @Composable
 private fun Work(g: GrabUi, laptop: Device?, onGrab: () -> Unit) {
@@ -375,10 +379,15 @@ private fun Work(g: GrabUi, laptop: Device?, onGrab: () -> Unit) {
                 }
             }
             val pop = remember { Animatable(.6f) }
-            LaunchedEffect(Unit) { pop.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy)) }
+            val seen = remember { BringIntoViewRequester() }
+            LaunchedEffect(Unit) {
+                launch { pop.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy)) }
+                delay(60)
+                seen.bringIntoView() // small phones: scroll so the button is on screen
+            }
             Button(
                 onClick = onGrab, shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth().height(54.dp).graphicsLayer { scaleX = pop.value; scaleY = pop.value },
+                modifier = Modifier.fillMaxWidth().height(54.dp).bringIntoViewRequester(seen).graphicsLayer { scaleX = pop.value; scaleY = pop.value },
             ) {
                 Image(painterResource(R.drawable.ic_grab), contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(10.dp))
@@ -508,6 +517,7 @@ private fun Trail() {
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Done(g: GrabUi, laptop: Device?, onOpen: () -> Unit, onBeam: (String, Uri) -> Unit) {
     val pop = remember { Animatable(.4f) }
@@ -556,7 +566,9 @@ private fun Done(g: GrabUi, laptop: Device?, onOpen: () -> Unit, onBeam: (String
                 modifier = Modifier.weight(1.4f).height(52.dp), shape = RoundedCornerShape(16.dp),
             ) { Text(if (fromLaptop) "On laptop too" else "Beam to laptop", fontWeight = FontWeight.Bold, maxLines = 1) }
         }
-        TextButton(onClick = { Grab.reset() }) { Text("Grab another", color = Amber) }
+        val seen = remember { BringIntoViewRequester() }
+        LaunchedEffect(Unit) { delay(400); seen.bringIntoView() }
+        TextButton(onClick = { Grab.reset() }, modifier = Modifier.bringIntoViewRequester(seen)) { Text("Grab another", color = Amber) }
     }
 }
 

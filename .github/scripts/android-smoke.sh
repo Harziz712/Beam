@@ -56,12 +56,21 @@ PY
   adb shell input tap $(cat /tmp/xy)
 }
 
+SCREEN_W=0; SCREEN_H=0
+screen_size() {
+  [ "$SCREEN_H" -gt 0 ] && return
+  read SCREEN_W SCREEN_H < <(adb shell wm size | tr -d '\r' | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\1 \2/p' | tail -1)
+  echo "screen ${SCREEN_W}x${SCREEN_H}"
+}
+swipe_up() { screen_size; adb shell input swipe $((SCREEN_W/2)) $((SCREEN_H*6/10)) $((SCREEN_W/2)) $((SCREEN_H*3/10)) 400; }
+swipe_down() { screen_size; adb shell input swipe $((SCREEN_W/2)) $((SCREEN_H*3/10)) $((SCREEN_W/2)) $((SCREEN_H*7/10)) 400; }
+
 wait_for() {  # wait up to $2 seconds for text $1 on screen
   for i in $(seq 1 "$2"); do
     adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
     grep -q "$1" /tmp/ui.xml && return 0
     # small screens: what we want may be just below the fold
-    [ $((i % 4)) -eq 0 ] && adb shell input swipe 540 1300 540 700 300
+    [ $((i % 4)) -eq 0 ] && swipe_up
     sleep 1
   done
   return 1
@@ -180,7 +189,7 @@ echo "GRAB ON PHONE OK: 2.5 MB video saved to the Gallery"
 wait_for "Grab another" 10 || fail "no Grab another"
 tap "Grab another" || fail "no Grab another"
 sleep 1
-adb shell input swipe 540 600 540 1500 300   # back to the top of the Grab tab
+swipe_down; swipe_down   # back to the top of the Grab tab
 sleep 1
 adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
 screen "grab again"
