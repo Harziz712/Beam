@@ -5,7 +5,8 @@
 //! node events become window events (`state`, `ask`, `ask-closed`, `progress`,
 //! `finished`, documented in `beam-node`), and the window's buttons call the
 //! commands below. The window also gets `drag` and `dropped` for files dragged
-//! onto it.
+//! onto it, and `grab` events for videos being grabbed (from the Grab tab, or for
+//! the phone when it asks this PC to download).
 //!
 //! Closing the window hides it to the tray, so the PC keeps receiving.
 
@@ -13,6 +14,8 @@
 
 use beam_core::discovery::Platform;
 use beam_core::transfer::Source;
+use beam_grab::YtDlp;
+use beam_node::grab::{self, Quality};
 use beam_node::{Config, Node, StateView, Ui};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -20,6 +23,7 @@ use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 
 /// Node events go straight to the window.
@@ -110,6 +114,72 @@ fn show_file(path: String) -> Result<(), String> {
     reveal(Path::new(&path), true)
 }
 
+// ----------------------------------------------------------------- grab
+
+/// The link on the clipboard, if it's one Grab can take.
+#[tauri::command]
+fn grab_clipboard(app: AppHandle) -> Option<String> {
+    let text = app.clipboard().read_text().ok()?;
+    let link = grab::find_link(&text)?;
+    grab::site_of(&link).map(|_| link)
+}
+
+#[derive(serde::Serialize)]
+struct Preview {
+    site: Option<grab::Site>,
+    info: beam_grab::Info,
+    /// The thumbnail as a data: URL, fetched here so the window never loads anything from the internet.
+    image: Option<String>,
+}
+
+/// Look a link up before grabbing: title, picture, sizes. Takes a few seconds.
+#[tauri::command]
+async fn grab_preview(ytdlp: State<'_, Arc<YtDlp>>, link: String) -> Result<Preview, String> {
+    let site = if any_link() { grab::site_of(&link) } else { Some(grab::check_link(&link)?) };
+    let y = ytdlp.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let info = y.probe(&link)?;
+        let image = info.thumbnail.as_deref().and_then(YtDlp::thumbnail_data_url);
+        Ok(Preview { site, info, image })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Start grabbing on this PC. `grab` events follow.
+#[tauri::command]
+fn grab_start(node: State<'_, Node>, link: String, quality: String) -> Result<u64, String> {
+    node.grab_here(&link, Quality::parse(&quality))
+}
+
+#[tauri::command]
+fn grab_cancel(node: State<'_, Node>, job: u64) {
+    node.cancel_grab(job);
+}
+
+/// Make sure yt-dlp is ready (downloads it the first time), so the first grab isn't
+/// slow. Returns whether any link is allowed (a test switch; see `any_link`).
+#[tauri::command]
+async fn grab_setup(ytdlp: State<'_, Arc<YtDlp>>) -> Result<bool, String> {
+    let y = ytdlp.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || y.ensure(&mut |_| {}).map(|_| any_link())).await.map_err(|e| e.to_string())?
+}
+
+/// Test switch: debug builds started with BEAM_GRAB_ANY_LINK=1 also grab from other
+/// links (a local test server). Release builds never do.
+fn any_link() -> bool {
+    cfg!(debug_assertions) && std::env::var("BEAM_GRAB_ANY_LINK").is_ok_and(|v| v == "1")
+}
+
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    #[cfg(windows)]
+    let r = std::process::Command::new("explorer").arg(&path).spawn();
+    #[cfg(not(windows))]
+    let r = std::process::Command::new("xdg-open").arg(&path).spawn();
+    r.map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Open a folder in Explorer, or select a file in its folder.
 fn reveal(path: &Path, select: bool) -> Result<(), String> {
     #[cfg(windows)]
@@ -145,12 +215,18 @@ fn main() {
         // A second launch just brings the first window forward (two copies can't share the port).
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let data = beam_core::default_data_dir();
             let inbox = app.path().download_dir().unwrap_or_else(|_| data.clone()).join("Beam");
-            let cfg = Config::new(data, inbox, computer_name(), Platform::Windows);
+            let ytdlp = Arc::new(YtDlp::new(&data));
+            let mut cfg = Config::new(data, inbox, computer_name(), Platform::Windows);
+            cfg.grab_any_link = any_link();
             let node = Node::start(cfg, Arc::new(WindowUi(app.handle().clone())))?;
+            // This PC can grab videos, for itself and for a paired phone that asks.
+            node.set_grabber(ytdlp.clone());
             app.manage(node);
+            app.manage(ytdlp);
 
             let open = MenuItem::with_id(app, "open", "Open Beam", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit Beam", true, None::<&str>)?;
@@ -200,7 +276,13 @@ fn main() {
             send_files,
             forget,
             open_inbox,
-            show_file
+            show_file,
+            open_file,
+            grab_clipboard,
+            grab_preview,
+            grab_start,
+            grab_cancel,
+            grab_setup
         ])
         .run(tauri::generate_context!())
         .expect("Beam failed to start");

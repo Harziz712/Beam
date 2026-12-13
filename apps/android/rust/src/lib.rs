@@ -6,7 +6,11 @@
 //! questions, progress) crosses as JSON, exactly the events the Windows app gets.
 //!
 //! Calls back into Kotlin go through the `BeamListener` passed to `start`:
-//! `onEvent(name, json)`, `onAttention()`, and `onFileReceived(path): String`.
+//! `onEvent(name, json)`, `onAttention()`, and `onFileReceived(path, grabbed): String`.
+//!
+//! Grab on the phone itself runs in Kotlin (yt-dlp embedded by youtubedl-android).
+//! What comes through here is the link check shared with the PC, and asking the
+//! laptop to grab ("Download on: Laptop").
 //!
 //! Files to send arrive as file descriptors that Kotlin opened from content URIs
 //! and detached. They are read through those descriptors directly (reopening by
@@ -65,11 +69,13 @@ impl Ui for KotlinUi {
         self.with_env(|env| env.call_method(&self.listener, "onAttention", "()V", &[]).map(|_| ()));
     }
 
-    fn file_received(&self, path: &Path) -> String {
+    fn file_received(&self, path: &Path, grabbed: bool) -> String {
         let fallback = path.display().to_string();
         self.with_env(|env| {
             let p = env.new_string(&fallback)?;
-            let out = env.call_method(&self.listener, "onFileReceived", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&p)])?.l()?;
+            let out = env
+                .call_method(&self.listener, "onFileReceived", "(Ljava/lang/String;Z)Ljava/lang/String;", &[JValue::Object(&p), JValue::Bool(grabbed as u8)])?
+                .l()?;
             let s: String = env.get_string(&JString::from(out))?.into();
             Ok(s)
         })
@@ -209,5 +215,39 @@ pub extern "system" fn Java_app_beam_android_BeamCore_send<'l>(
 pub extern "system" fn Java_app_beam_android_BeamCore_forget<'l>(mut env: JNIEnv<'l>, _this: JObject<'l>, id: JString<'l>) -> jstring {
     let id = string(&mut env, &id).unwrap_or_default();
     let r = guard(|| node()?.forget(&id));
+    result(&mut env, r)
+}
+
+// -------------------------------------------------------------------- grab
+
+/// `grabLink(text): String?`: the supported link inside some text, as
+/// `{"link":"…","site":"instagram"}`, or null.
+#[no_mangle]
+pub extern "system" fn Java_app_beam_android_BeamCore_grabLink<'l>(mut env: JNIEnv<'l>, _this: JObject<'l>, text: JString<'l>) -> jstring {
+    let text = string(&mut env, &text).unwrap_or_default();
+    let found = beam_node::grab::find_link(&text).and_then(|link| {
+        let site = beam_node::grab::site_of(&link)?;
+        Some(serde_json::json!({ "link": link, "site": site }).to_string())
+    });
+    match found {
+        Some(json) => env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// `grabOn(id, link, quality): String?`: ask a paired device to grab `link` and
+/// Beam it here. `quality` is "hd", "sd" or "audio". Progress comes as `grab` events.
+#[no_mangle]
+pub extern "system" fn Java_app_beam_android_BeamCore_grabOn<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    id: JString<'l>,
+    link: JString<'l>,
+    quality: JString<'l>,
+) -> jstring {
+    let id = string(&mut env, &id).unwrap_or_default();
+    let link = string(&mut env, &link).unwrap_or_default();
+    let quality = beam_node::grab::Quality::parse(&string(&mut env, &quality).unwrap_or_default());
+    let r = guard(|| node()?.grab_on(&id, &link, quality).map(|_| ()));
     result(&mut env, r)
 }

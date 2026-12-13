@@ -290,6 +290,8 @@ impl Tls {
         let key = Arc::new(key);
         let trust = Arc::new(trust);
         let pairing_open = Arc::new(AtomicBool::new(false));
+        // Deprecated in rustls 0.23.48+ only for lacking post-quantum key exchange.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let algs = provider.signature_verification_algorithms;
 

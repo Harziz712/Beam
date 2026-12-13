@@ -15,7 +15,17 @@
     <span class="me" id="me" title="This PC's name and key ID"></span>
   </header>
 
-  <main>
+  <nav class="tabs" role="tablist" aria-label="Beam">
+    <button class="tab" role="tab" id="tab-devices" aria-selected="true" aria-controls="view-devices" type="button">Devices</button>
+    <button class="tab" role="tab" id="tab-grab" aria-selected="false" aria-controls="view-grab" type="button">Grab</button>
+  </nav>
+
+  <div class="g-for card" id="g-for" hidden aria-live="polite">
+    <div class="row-head"><span class="strong" id="g-for-title"></span><span class="mono" id="g-for-pct"></span></div>
+    <div class="bar"><span id="g-for-fill"></span></div>
+  </div>
+
+  <main id="view-devices" role="tabpanel" aria-labelledby="tab-devices">
     <div class="alert" id="alert" role="alert" hidden></div>
 
     <!-- Paired devices, or the first-run card -->
@@ -82,6 +92,96 @@
     </section>
   </main>
 
+  <main id="view-grab" class="grab" role="tabpanel" aria-labelledby="tab-grab" hidden>
+    <form class="capsule" id="g-form" data-mode="idle">
+      <div class="cap-glow" aria-hidden="true"></div>
+      <div class="cap-ring" aria-hidden="true"></div>
+      <div class="cap-inner">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#A8AFB9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>
+        <label for="g-link" class="sr">Video link</label>
+        <input id="g-link" placeholder="Paste a video link" spellcheck="false" autocomplete="off">
+        <span class="typed" id="g-typed" aria-hidden="true" hidden></span>
+        <button class="primary" id="g-paste" type="button">Paste</button>
+      </div>
+    </form>
+
+    <div class="g-sites" id="g-sites" aria-label="Supported sites">
+      <span data-site="instagram">Instagram</span><span data-site="tiktok">TikTok</span><span data-site="x">X</span><span data-site="threads">Threads</span><span data-site="facebook">Facebook</span>
+    </div>
+
+    <div class="g-stage" id="g-stage">
+      <div class="g-hint" id="g-idle">
+        <p>Copy a video link in Instagram, TikTok, X, Threads or Facebook, then press <strong>Paste</strong>.</p>
+        <p class="muted small" id="g-setup">Public videos only. Save what you're allowed to keep.</p>
+      </div>
+
+      <div class="g-work" id="g-work" hidden>
+        <div class="g-card" id="g-card">
+          <div class="g-frame" aria-hidden="true"></div>
+          <div class="g-dots" id="g-dots" aria-hidden="true"></div>
+          <div class="g-scan" id="g-scan" aria-hidden="true"></div>
+          <div class="g-media" id="g-media" hidden>
+            <img id="g-thumb" alt="" hidden>
+            <span class="g-play" id="g-play" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" fill="#F2F4F7"/></svg></span>
+            <span class="g-dur" id="g-dur" hidden></span>
+            <div class="g-pct" id="g-pct" hidden><b id="g-pct-n">0%</b><span id="g-speed"></span></div>
+          </div>
+          <svg class="g-ring" id="g-ring" viewBox="0 0 186 250" aria-hidden="true" hidden>
+            <defs><linearGradient id="gring" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFB020"/><stop offset=".5" stop-color="#FF6B4A"/><stop offset="1" stop-color="#8B5CF6"/></linearGradient></defs>
+            <rect x="4" y="4" width="178" height="242" rx="26" fill="none" stroke="#1F242C" stroke-width="5"/>
+            <rect id="g-ring-fill" x="4" y="4" width="178" height="242" rx="26" fill="none" stroke="url(#gring)" stroke-width="5" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100"/>
+          </svg>
+        </div>
+        <div class="g-trail" id="g-trail" aria-hidden="true" hidden></div>
+        <div class="g-text">
+          <div class="g-title" id="g-title">Finding the video…</div>
+          <div class="g-sub muted small" id="g-sub"></div>
+        </div>
+        <div class="g-quality" id="g-quality" hidden>
+          <button type="button" data-q="hd" class="on">1080p</button>
+          <button type="button" data-q="sd">720p</button>
+          <button type="button" data-q="audio">Audio</button>
+        </div>
+        <div class="g-actions">
+          <button class="primary big" id="g-go" type="button" hidden>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12M6 11l6 6 6-6M5 20h14"/></svg>Grab it
+          </button>
+          <button class="secondary" id="g-cancel" type="button" hidden>Cancel</button>
+        </div>
+      </div>
+
+      <div class="g-done" id="g-done" hidden>
+        <div class="g-check">
+          <div class="g-sparks" id="g-sparks" aria-hidden="true"></div>
+          <span class="g-tick"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#0B0D10" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" stroke-dasharray="48"/></svg></span>
+        </div>
+        <div class="g-title" id="g-done-title">Saved</div>
+        <div class="muted small" id="g-done-sub"></div>
+        <div class="g-actions three">
+          <button class="secondary" id="g-open" type="button">Open</button>
+          <button class="secondary" id="g-show" type="button">Show</button>
+          <button class="primary" id="g-beam" type="button">Beam to phone</button>
+        </div>
+        <button class="link" id="g-again" type="button">Grab another</button>
+      </div>
+
+      <div class="g-error" id="g-error" hidden>
+        <p id="g-error-text"></p>
+        <button class="link" id="g-retry" type="button">Try another link</button>
+      </div>
+    </div>
+
+    <div class="g-shelf" id="g-shelf">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+      Downloads\Beam
+    </div>
+
+    <section aria-labelledby="g-recent-title">
+      <div class="row-head"><h2 id="g-recent-title">Recent grabs</h2><button class="link" id="g-folder" type="button">Open folder</button></div>
+      <div class="list" id="g-recent"></div>
+    </section>
+  </main>
+
   <footer class="bottom">
     <span><i class="dot ok" aria-hidden="true"></i>Encrypted · TLS 1.3</span>
     <span id="listening"></span>
@@ -102,5 +202,6 @@
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
 <script src="app.js"></script>
+<script src="grab.js"></script>
 </body>
 </html>
