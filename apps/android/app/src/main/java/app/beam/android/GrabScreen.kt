@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -148,7 +149,7 @@ fun GrabScreen(laptop: Device?, incoming: String?, onIncomingTaken: () -> Unit, 
 
         SiteChips(g.site, g.stage)
 
-        Box(Modifier.fillMaxWidth().height(430.dp), contentAlignment = Alignment.TopCenter) {
+        Box(Modifier.fillMaxWidth().heightIn(min = 300.dp), contentAlignment = Alignment.TopCenter) {
             when (g.stage) {
                 GStage.Idle, GStage.Reading -> IdleHint(g, clipLink, laptop) { Grab.start(context, it) }
                 GStage.Scanning, GStage.Preview, GStage.Downloading, GStage.Stashing -> Work(g, laptop) { Grab.grab(context, laptop?.id) }
@@ -334,14 +335,14 @@ private fun Work(g: GrabUi, laptop: Device?, onGrab: () -> Unit) {
     LaunchedEffect(g.stage) { if (g.stage == GStage.Stashing) stash.animateTo(1f, tween(800, easing = Stash)) }
     val density = LocalDensity.current
 
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.padding(top = 8.dp).size(186.dp, 250.dp), contentAlignment = Alignment.Center) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.padding(top = 4.dp).size(156.dp, 212.dp), contentAlignment = Alignment.Center) {
             if (g.stage == GStage.Stashing) Trail()
             Box(
-                Modifier.size(150.dp, 214.dp).graphicsLayer {
+                Modifier.size(126.dp, 180.dp).graphicsLayer {
                     val t = stash.value
                     val lift = with(density) { 14.dp.toPx() }
-                    val drop = with(density) { 330.dp.toPx() }
+                    val drop = with(density) { 280.dp.toPx() }
                     translationY = if (t < .3f) -lift * (t / .3f) else -lift + (drop + lift) * ((t - .3f) / .7f)
                     val s = if (t < .3f) 1f + .04f * (t / .3f) else 1.04f - .92f * ((t - .3f) / .7f)
                     scaleX = s; scaleY = s
@@ -357,7 +358,7 @@ private fun Work(g: GrabUi, laptop: Device?, onGrab: () -> Unit) {
             GStage.Scanning -> "Finding the video…"
             else -> g.title
         }
-        Text(title, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Text1, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(title, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Text1, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
         val sub = listOfNotNull(g.uploader, Grab.SITE_NAMES[g.site], if (g.stage == GStage.Preview) qualityLine(g) else null, if (g.stage == GStage.Downloading) g.note else null).joinToString(" · ")
         if (sub.isNotEmpty()) Text(sub, fontSize = 12.5.sp, color = Muted, textAlign = TextAlign.Center)
         if (g.stage == GStage.Preview) {
@@ -377,7 +378,7 @@ private fun Work(g: GrabUi, laptop: Device?, onGrab: () -> Unit) {
             LaunchedEffect(Unit) { pop.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy)) }
             Button(
                 onClick = onGrab, shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth().height(56.dp).graphicsLayer { scaleX = pop.value; scaleY = pop.value },
+                modifier = Modifier.fillMaxWidth().height(54.dp).graphicsLayer { scaleX = pop.value; scaleY = pop.value },
             ) {
                 Image(painterResource(R.drawable.ic_grab), contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(10.dp))
@@ -453,8 +454,8 @@ private fun Particles(gathering: Boolean, key: String) {
         for (i in 0 until 24) {
             val col = i % 4
             val row = i / 4
-            val tx = 14.dp.toPx() + col * 36.dp.toPx()
-            val ty = 14.dp.toPx() + row * 34.dp.toPx()
+            val tx = 12.dp.toPx() + col * 30.dp.toPx()
+            val ty = 12.dp.toPx() + row * 28.dp.toPx()
             val a = i * 2.39996f
             val r = (150 + (i % 5) * 26).dp.toPx()
             val p = ((timeline.value * total - i * 25f) / 900f).coerceIn(0f, 1f)
@@ -482,7 +483,7 @@ private fun Particles(gathering: Boolean, key: String) {
 private fun ChargeRing(fraction: Float) {
     val shown = remember { Animatable(0f) }
     LaunchedEffect(fraction) { shown.animateTo(fraction, tween(150, easing = LinearEasing)) }
-    Canvas(Modifier.size(186.dp, 250.dp)) {
+    Canvas(Modifier.size(156.dp, 212.dp)) {
         val w = 5.dp.toPx()
         val path = Path().apply { addRoundRect(RoundRect(w / 2, w / 2, size.width - w / 2, size.height - w / 2, CornerRadius(26.dp.toPx()))) }
         drawPath(path, Color(0xFF1F242C), style = Stroke(w))
@@ -499,7 +500,7 @@ private fun Trail() {
     val t = remember { Animatable(0f) }
     LaunchedEffect(Unit) { t.animateTo(1f, tween(700, delayMillis = 100)) }
     Box(
-        Modifier.padding(top = 120.dp).size(4.dp, 210.dp).graphicsLayer {
+        Modifier.padding(top = 100.dp).size(4.dp, 210.dp).graphicsLayer {
             transformOrigin = androidx.compose.ui.graphics.TransformOrigin(.5f, 0f)
             scaleY = t.value
             alpha = if (t.value < .3f) t.value / .3f else 1f - (t.value - .3f) / .7f
@@ -517,7 +518,7 @@ private fun Done(g: GrabUi, laptop: Device?, onOpen: () -> Unit, onBeam: (String
         pop.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow))
     }
     val fromLaptop = g.where == "laptop"
-    Column(Modifier.fillMaxWidth().padding(top = 30.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Box(Modifier.size(140.dp), contentAlignment = Alignment.Center) {
             Canvas(Modifier.fillMaxSize()) {
                 val c = center

@@ -60,6 +60,8 @@ wait_for() {  # wait up to $2 seconds for text $1 on screen
   for i in $(seq 1 "$2"); do
     adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
     grep -q "$1" /tmp/ui.xml && return 0
+    # small screens: what we want may be just below the fold
+    [ $((i % 4)) -eq 0 ] && adb shell input swipe 540 1300 540 700 300
     sleep 1
   done
   return 1
@@ -175,8 +177,12 @@ SIZE=$(adb shell "stat -c %s /sdcard/Movies/Beam/clip*" | tr -d '\r' | head -1)
 echo "GRAB ON PHONE OK: 2.5 MB video saved to the Gallery"
 
 # ------------------------------------------- Download on: Laptop (the CLI grabs it)
+wait_for "Grab another" 10 || fail "no Grab another"
 tap "Grab another" || fail "no Grab another"
 sleep 1
+adb shell input swipe 540 600 540 1500 300   # back to the top of the Grab tab
+sleep 1
+adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
 screen "grab again"
 tap "Laptop" || fail "no Laptop switch"
 sleep 1
