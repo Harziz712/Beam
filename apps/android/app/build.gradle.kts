@@ -66,6 +66,12 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
+    }
+    packaging {
+        // youtubedl-android unpacks Python from its native libraries at runtime, so they
+        // must stay as real files on the phone (see android:extractNativeLibs).
+        jniLibs { useLegacyPackaging = true }
     }
 }
 
@@ -77,4 +83,6 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.core:core-ktx:1.16.0")
+    // Grab: yt-dlp with its own Python, embedded (https://github.com/yausername/youtubedl-android).
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
 }

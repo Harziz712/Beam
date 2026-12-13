@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 
 /// Protocol version sent in `Hello`. Bump on any breaking change.
 /// v2: runs inside TLS 1.3; `device_id` is the key fingerprint; adds pairing messages.
+/// (Grab messages were added within v2: an older device answers them by closing the connection.)
 pub const PROTOCOL_VERSION: u16 = 2;
 /// Largest frame we will accept (a 1 MiB chunk plus headroom).
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
@@ -39,6 +40,15 @@ pub enum Message {
     PairRequest,
     /// Each side's answer to "do these four words match?". Both must say yes.
     PairResult { ok: bool },
+    /// "Please download this video and send it to me." Only from a paired device.
+    /// `quality`: 1 = up to 1080p, 2 = up to 720p, 3 = audio only.
+    GrabRequest { url: String, quality: u8 },
+    /// Progress of a requested grab. `stage`: 0 = finding the video, 1 = downloading.
+    /// `total` is 0 while unknown. `speed` is bytes per second.
+    GrabStatus { stage: u8, done: u64, total: u64, speed: u64 },
+    /// The grab didn't work; a sentence for the user. On success the grabbing
+    /// device sends a normal `Offer` with the video instead.
+    GrabFailed { reason: String },
 }
 
 impl Message {
@@ -55,6 +65,9 @@ impl Message {
             Message::Cancel { .. } => 9,
             Message::PairRequest => 10,
             Message::PairResult { .. } => 11,
+            Message::GrabRequest { .. } => 12,
+            Message::GrabStatus { .. } => 13,
+            Message::GrabFailed { .. } => 14,
         }
     }
 
@@ -97,6 +110,17 @@ impl Message {
             Message::Cancel { reason } => put_str(&mut p, reason),
             Message::PairRequest => {}
             Message::PairResult { ok } => p.push(*ok as u8),
+            Message::GrabRequest { url, quality } => {
+                put_str(&mut p, url);
+                p.push(*quality);
+            }
+            Message::GrabStatus { stage, done, total, speed } => {
+                p.push(*stage);
+                p.extend_from_slice(&done.to_be_bytes());
+                p.extend_from_slice(&total.to_be_bytes());
+                p.extend_from_slice(&speed.to_be_bytes());
+            }
+            Message::GrabFailed { reason } => put_str(&mut p, reason),
         }
         let mut out = Vec::with_capacity(p.len() + 5);
         out.extend_from_slice(&((p.len() + 1) as u32).to_be_bytes());
@@ -135,6 +159,9 @@ impl Message {
             9 => Message::Cancel { reason: r.string()? },
             10 => Message::PairRequest,
             11 => Message::PairResult { ok: r.u8()? != 0 },
+            12 => Message::GrabRequest { url: r.string()?, quality: r.u8()? },
+            13 => Message::GrabStatus { stage: r.u8()?, done: r.u64()?, total: r.u64()?, speed: r.u64()? },
+            14 => Message::GrabFailed { reason: r.string()? },
             t => return Err(bad(&format!("unknown message type {t}"))),
         };
         if r.pos != payload.len() {
@@ -247,6 +274,9 @@ mod tests {
         roundtrip(Message::PairRequest);
         roundtrip(Message::PairResult { ok: true });
         roundtrip(Message::PairResult { ok: false });
+        roundtrip(Message::GrabRequest { url: "https://www.instagram.com/reel/abc/".into(), quality: 1 });
+        roundtrip(Message::GrabStatus { stage: 1, done: 5_000_000, total: 18_000_000, speed: 6_400_000 });
+        roundtrip(Message::GrabFailed { reason: "private video".into() });
     }
 
     #[test]

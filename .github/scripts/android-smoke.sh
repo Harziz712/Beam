@@ -41,6 +41,41 @@ PY
   adb shell input tap $(cat /tmp/xy)
 }
 
+tap_prefix() {  # tap the element whose text starts with $1
+  python3 - "$1" <<'PY' > /tmp/xy || return 1
+import re,sys,html
+x=open('/tmp/ui.xml',encoding='utf-8').read()
+for m in re.finditer(r'<node [^>]*>', x):
+    n=m.group(0)
+    t=re.search(r' text="([^"]*)"', n)
+    if t and html.unescape(t.group(1)).startswith(sys.argv[1]):
+        a,b,c,d=map(int,re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',n).groups())
+        print((a+c)//2,(b+d)//2); sys.exit(0)
+sys.exit(1)
+PY
+  adb shell input tap $(cat /tmp/xy)
+}
+
+SCREEN_W=0; SCREEN_H=0
+screen_size() {
+  [ "$SCREEN_H" -gt 0 ] && return
+  read SCREEN_W SCREEN_H < <(adb shell wm size | tr -d '\r' | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\1 \2/p' | tail -1)
+  echo "screen ${SCREEN_W}x${SCREEN_H}"
+}
+swipe_up() { screen_size; adb shell input swipe $((SCREEN_W/2)) $((SCREEN_H*6/10)) $((SCREEN_W/2)) $((SCREEN_H*3/10)) 400; }
+swipe_down() { screen_size; adb shell input swipe $((SCREEN_W/2)) $((SCREEN_H*3/10)) $((SCREEN_W/2)) $((SCREEN_H*7/10)) 400; }
+
+wait_for() {  # wait up to $2 seconds for text $1 on screen
+  for i in $(seq 1 "$2"); do
+    adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
+    grep -q "$1" /tmp/ui.xml && return 0
+    # small screens: what we want may be just below the fold
+    [ $((i % 4)) -eq 0 ] && swipe_up
+    sleep 1
+  done
+  return 1
+}
+
 tap_class() {  # tap the first element of class $1 (e.g. android.widget.EditText)
   python3 - "$1" <<'PY' > /tmp/xy || return 1
 import re,sys
@@ -59,12 +94,20 @@ echo "Installing $APK"
 adb install -r "$APK" || fail "install"
 adb shell pm grant $PKG android.permission.POST_NOTIFICATIONS || true
 adb shell dumpsys deviceidle whitelist +$PKG >/dev/null || true   # hides the battery card
+# Test switch (debug builds only): let Grab take the test server's links.
+adb shell "run-as $PKG mkdir -p files" && adb shell "run-as $PKG touch files/grab-any-link" || fail "couldn't set the grab test switch"
+
+# A pretend video site on this machine (10.0.2.2 from inside the emulator).
+mkdir -p /tmp/site
+head -c 2500000 /dev/urandom > /tmp/site/clip.mp4
+head -c 1800000 /dev/urandom > /tmp/site/clip2.mp4
+(cd /tmp/site && python3 -m http.server 8799 > /tmp/site.log 2>&1) &
 adb logcat -c
 
 # The "PC": answers yes to pairing and accepts files.
 mkdir -p /tmp/pc-inbox
 echo "SMOKE: starting the PC side"
-yes y 2>/dev/null | $BEAM --home /tmp/pc receive --pair --yes --port 47900 --dir /tmp/pc-inbox > /tmp/pc.log 2>&1 &
+yes y 2>/dev/null | BEAM_GRAB_ANY_LINK=1 $BEAM --home /tmp/pc receive --pair --yes --port 47900 --dir /tmp/pc-inbox > /tmp/pc.log 2>&1 &
 
 adb shell am start -n $PKG/.MainActivity || fail "launch"
 sleep 10
@@ -124,4 +167,50 @@ screen "after sharing"
 BACK=$(sha256sum "/tmp/pc-inbox/Lecture 7 – Thermodynamics.pdf" 2>/dev/null | cut -c1-64)
 [ "$BACK" = "$LOCAL" ] || { cat /tmp/pc.log; fail "phone → PC file missing or different"; }
 echo "SENT OK: phone → PC through Share → Beam, identical"
+
+# ---------------------------------------------------------------- Grab on the phone
+screen "before grab"
+for try in 1 2 3 4 5; do
+  tap "Grab" || fail "no Grab tab"
+  sleep 2
+  screen "grab tab"
+  grep -q 'text="Paste"' /tmp/ui.xml && break
+done
+grep -q 'text="Paste"' /tmp/ui.xml || fail "the Grab tab didn't open"
+tap_class android.widget.EditText || fail "no link field on the Grab tab"
+adb shell input text "http://10.0.2.2:8799/clip.mp4"
+adb shell input keyevent 66
+wait_for "Grab it" 90 || { screen "no preview"; fail "Grab preview didn't appear"; }
+screen "grab preview"
+tap "Grab it" || fail "no Grab it button"
+wait_for "Saved to your Gallery" 90 || { screen "grab stuck"; fail "phone grab didn't finish"; }
+screen "grab done"
+SIZE=$(adb shell "stat -c %s /sdcard/Movies/Beam/clip*" | tr -d '\r' | head -1)
+[ "$SIZE" = "2500000" ] || { adb shell ls -l /sdcard/Movies/Beam/; fail "grabbed video not in Movies/Beam (size '$SIZE')"; }
+echo "GRAB ON PHONE OK: 2.5 MB video saved to the Gallery"
+
+# ------------------------------------------- Download on: Laptop (the CLI grabs it)
+wait_for "Grab another" 10 || fail "no Grab another"
+tap "Grab another" || fail "no Grab another"
+sleep 1
+swipe_down; swipe_down   # back to the top of the Grab tab
+sleep 1
+adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
+screen "grab again"
+tap "Laptop" || fail "no Laptop switch"
+sleep 1
+tap_class android.widget.EditText || fail "no link field"
+adb shell input text "http://127.0.0.1:8799/clip2.mp4"   # the laptop's own address for the site
+adb shell input keyevent 66
+wait_for "Grab on " 90 || { screen "no laptop preview"; fail "laptop grab preview didn't appear"; }
+screen "laptop preview"
+tap_prefix "Grab on " || fail "no Grab on laptop button"
+wait_for "Saved to your Gallery" 90 || { screen "laptop grab stuck"; cat /tmp/pc.log; fail "laptop grab didn't finish"; }
+screen "laptop grab done"
+SIZE=$(adb shell "stat -c %s /sdcard/Movies/Beam/clip2*" | tr -d '\r' | head -1)
+[ "$SIZE" = "1800000" ] || { adb shell ls -l /sdcard/Movies/Beam/; tr '\r' '\n' < /tmp/pc.log | tail -20; fail "video from the laptop not in Movies/Beam (size '$SIZE')"; }
+grep -q "Sent .*clip2" /tmp/pc.log || { cat /tmp/pc.log; fail "the PC side didn't report the grab"; }
+echo "GRAB ON LAPTOP OK: the laptop grabbed it and Beamed it to the Gallery"
+
+adb shell pidof $PKG >/dev/null || fail "app died"
 echo "SMOKE TEST PASSED"

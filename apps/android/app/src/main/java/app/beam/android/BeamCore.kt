@@ -12,8 +12,11 @@ object BeamCore {
         System.loadLibrary("beam_android")
     }
 
-    /** Start receiving and discovery. Safe to call again: later calls do nothing. */
-    external fun start(dataDir: String, inbox: String, deviceName: String, listener: BeamListener): String?
+    /**
+     * Start receiving and discovery. Safe to call again: later calls do nothing.
+     * [grabAnyLink] is a test switch (see Grab.anyLinkAllowed); always false for people.
+     */
+    external fun start(dataDir: String, inbox: String, deviceName: String, listener: BeamListener, grabAnyLink: Boolean): String?
 
     /** The current state as JSON (`{}` before [start]). */
     external fun state(): String
@@ -40,6 +43,12 @@ object BeamCore {
 
     /** Unpair a device. */
     external fun forget(id: String): String?
+
+    /** The Instagram/TikTok/X/Threads/Facebook link inside [text], as `{"link","site"}` JSON, or null. */
+    external fun grabLink(text: String): String?
+
+    /** Ask a paired device to grab [link] ("hd", "sd" or "audio") and Beam it here. Null, or why not. */
+    external fun grabOn(id: String, link: String, quality: String): String?
 }
 
 /** What the Rust engine calls back into. Called on engine threads, never the main thread. */
@@ -50,6 +59,9 @@ interface BeamListener {
     /** A question is waiting for the user. */
     fun onAttention()
 
-    /** A file arrived at [path]; move it where the user will find it and return its new location. */
-    fun onFileReceived(path: String): String
+    /**
+     * A file arrived at [path] ([grabbed]: a video from Grab); move it where the user
+     * will find it and return its new location.
+     */
+    fun onFileReceived(path: String, grabbed: Boolean): String
 }

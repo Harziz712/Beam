@@ -16,7 +16,8 @@ use crate::secure::{is_not_paired, BeamStream, Connect, Fingerprint, Tls};
 use crate::transfer::{self, Identity, OutgoingFile, Progress, ReceiveReport, SendReport};
 use std::io;
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The device at the other end, as proved by TLS.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,14 @@ pub trait Host {
     fn accept_offer(&mut self, remote: &Remote, files: &[FileMeta]) -> bool;
     /// Called after each chunk arrives.
     fn progress(&mut self, _remote: &Remote, _p: &Progress) {}
+    /// A paired device asks this one to download a video (Grab) and send it back.
+    /// Report progress through `status(stage, done, total, speed)`; return the saved
+    /// file, or a sentence for the other device's user.
+    fn grab(&mut self, _remote: &Remote, _link: &str, _quality: u8, _status: &mut dyn FnMut(u8, u64, u64, u64)) -> Result<PathBuf, String> {
+        Err("That device can't grab videos.".into())
+    }
+    /// Called while sending a grabbed video back.
+    fn sent_progress(&mut self, _remote: &Remote, _p: &Progress) {}
 }
 
 /// What one [`serve`] call ended with.
@@ -44,6 +53,10 @@ pub enum Served {
     /// Someone said the words did not match (or declined).
     PairingDeclined(Remote),
     Received(Remote, ReceiveReport),
+    /// Grabbed a video for the other device and sent it over.
+    Grabbed(Remote, PathBuf),
+    /// A grab for the other device didn't work; they were told why.
+    GrabFailed(Remote, String),
 }
 
 /// Serve one accepted TCP connection to the end.
@@ -81,10 +94,74 @@ pub fn serve(tls: &Tls, tcp: TcpStream, me: &Identity, inbox: &Path, host: &mut 
             )?;
             Ok(Served::Received(remote.clone(), r))
         }
-        other => Err(bad(&format!("expected PairRequest or Offer, got {other:?}"))),
+        Message::GrabRequest { url, quality } => {
+            if !tls.trust().is_trusted(&remote.key) {
+                let _ = write_msg(&mut s, &Message::GrabFailed { reason: "not paired".into() });
+                return Err(denied(&format!("{} asked for a grab without pairing first", remote.name)));
+            }
+            let grabbed = {
+                let s = &mut s;
+                host.grab(&remote, &url, quality, &mut |stage, done, total, speed| {
+                    let _ = write_msg(s, &Message::GrabStatus { stage, done, total, speed });
+                })
+            };
+            match grabbed {
+                Ok(path) => {
+                    let files = transfer::prepare(std::slice::from_ref(&path))?;
+                    let id = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1);
+                    let host = std::cell::RefCell::new(&mut *host);
+                    transfer::send(&mut s, id, &files, |p| host.borrow_mut().sent_progress(&remote, p))?;
+                    Ok(Served::Grabbed(remote.clone(), path))
+                }
+                Err(reason) => {
+                    write_msg(&mut s, &Message::GrabFailed { reason: reason.clone() })?;
+                    Ok(Served::GrabFailed(remote.clone(), reason))
+                }
+            }
+        }
+        other => Err(bad(&format!("expected PairRequest, Offer or GrabRequest, got {other:?}"))),
     })();
     s.close();
     result
+}
+
+/// Ask a paired device to download a video (Grab) and send it here. `on_status`
+/// gets `(stage, done, total, speed)` while it downloads (stage 0 = finding the
+/// video, 1 = downloading); `on_progress` while the video comes over. The video is
+/// accepted automatically, since this device asked for it.
+#[allow(clippy::too_many_arguments)]
+pub fn request_grab(
+    tls: &Tls,
+    tcp: TcpStream,
+    me: &Identity,
+    link: &str,
+    quality: u8,
+    inbox: &Path,
+    mut on_status: impl FnMut(u8, u64, u64, u64),
+    on_progress: impl FnMut(&Progress),
+) -> io::Result<(Remote, ReceiveReport)> {
+    let (mut s, remote) = open(tls, tls.connect(tcp, Connect::Paired), me).map_err(|e| {
+        if is_not_paired(&e) {
+            denied("this device and that one are not paired. Pair them first")
+        } else {
+            e
+        }
+    })?;
+    let result = (|| {
+        write_msg(&mut s, &Message::GrabRequest { url: link.to_string(), quality })?;
+        loop {
+            match read_msg(&mut s)? {
+                Message::GrabStatus { stage, done, total, speed } => on_status(stage, done, total, speed),
+                Message::GrabFailed { reason } => return Err(io::Error::other(reason)),
+                Message::Offer { transfer_id, files } => {
+                    return transfer::receive_offer(&mut s, transfer_id, files, inbox, |_| true, on_progress);
+                }
+                other => return Err(bad(&format!("expected GrabStatus or Offer, got {other:?}"))),
+            }
+        }
+    })();
+    s.close();
+    result.map(|r| (remote, r))
 }
 
 /// Pair with a device whose pairing window is open. `confirm` shows the four words

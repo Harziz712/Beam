@@ -7,6 +7,10 @@
 //!   beam devices                                              list paired devices
 //!   beam forget <ID>                                          unpair a device (ID as shown by `beam devices`)
 //!   beam id                                                   show this device's name and key fingerprint
+//!   beam grab <LINK> [--quality hd|sd|audio] [--dir FOLDER]   save a video from Instagram, TikTok, X, Threads or Facebook
+//!   beam grab --on <IP[:PORT]> <LINK> [--quality …]           ask a paired device to grab it and send it here
+//!
+//! `beam receive` also grabs for a paired phone that asks ("Download on: Laptop").
 //!
 //! Add `--home FOLDER` to any command to keep this device's key somewhere else, for
 //! example to run two separate "devices" on one PC.
@@ -17,6 +21,7 @@ use beam_core::secure::{DeviceKey, Fingerprint, Tls, TrustStore};
 use beam_core::session::{self, Host, Remote, Served};
 use beam_core::transfer::{self, Identity, Progress};
 use beam_core::DEFAULT_PORT;
+use beam_node::grab::{GrabProgress, Grabber, Quality};
 use std::io::{self, BufRead, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -34,18 +39,21 @@ const USAGE: &str = "usage:
   beam devices
   beam forget <ID>
   beam id
+  beam grab <LINK> [--quality hd|sd|audio] [--dir FOLDER]
+  beam grab --on <IP[:PORT]> <LINK> [--quality hd|sd|audio] [--dir FOLDER]
 options for every command: --home FOLDER   where this device's key and paired list live";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let home = take_flag(&mut args, "--home").map(PathBuf::from).unwrap_or_else(beam_core::default_data_dir);
     let result = match args.first().map(String::as_str) {
-        Some("receive") => setup(&home).and_then(|d| cmd_receive(&d, &args[1..])),
+        Some("receive") => setup(&home).and_then(|d| cmd_receive(&d, &home, &args[1..])),
         Some("pair") if args.len() == 2 => setup(&home).and_then(|d| cmd_pair(&d, &args[1])),
         Some("send") if args.len() >= 3 => setup(&home).and_then(|d| cmd_send(&d, &args[1..])),
         Some("discover") => cmd_discover(&args[1..]),
         Some("devices") => setup(&home).map(|d| cmd_devices(&d)),
         Some("forget") if args.len() == 2 => setup(&home).and_then(|d| cmd_forget(&d, &args[1])),
+        Some("grab") if args.len() >= 2 => cmd_grab(&home, &args[1..]),
         Some("id") => setup(&home).map(|d| {
             println!("{}\nkey fingerprint {}\nstored in {}", d.me.device_name, d.tls.fingerprint().to_hex(), home.display());
         }),
@@ -113,6 +121,7 @@ fn dial(addr: &str) -> io::Result<TcpStream> {
 struct Terminal {
     auto_yes: bool,
     meter: Meter,
+    grabber: beam_grab::YtDlp,
 }
 
 impl Host for Terminal {
@@ -136,12 +145,108 @@ impl Host for Terminal {
     fn progress(&mut self, _: &Remote, p: &Progress) {
         self.meter.show(p);
     }
+
+    fn grab(&mut self, remote: &Remote, link: &str, quality: u8, status: &mut dyn FnMut(u8, u64, u64, u64)) -> Result<PathBuf, String> {
+        check_link(link)?;
+        println!("\n{} asked this computer to grab {link}", remote.name);
+        status(0, 0, 0, 0);
+        let mut meter = GrabMeter::default();
+        let dir = std::env::temp_dir().join("beam-grabs");
+        let saved = self.grabber.grab(link, Quality::from_code(quality), &dir, &mut |p| {
+            meter.show(&p);
+            status(1, p.done, p.total, p.speed);
+        }, &AtomicBool::new(false));
+        println!();
+        match &saved {
+            Ok(p) => println!("Grabbed {}. Sending it to {}…", p.display(), remote.name),
+            Err(e) => println!("Couldn't grab it: {e}"),
+        }
+        saved
+    }
 }
 
-fn cmd_receive(d: &Device, args: &[String]) -> io::Result<()> {
+/// Grab only takes the supported sites, unless `BEAM_GRAB_ANY_LINK=1` (for tests).
+fn check_link(link: &str) -> Result<(), String> {
+    if std::env::var("BEAM_GRAB_ANY_LINK").is_ok_and(|v| v == "1") && (link.starts_with("http://") || link.starts_with("https://")) {
+        return Ok(());
+    }
+    beam_node::grab::check_link(link).map(|_| ())
+}
+
+#[derive(Default)]
+struct GrabMeter {
+    last: Option<Instant>,
+}
+
+impl GrabMeter {
+    fn show(&mut self, p: &GrabProgress) {
+        let end = p.total > 0 && p.done >= p.total;
+        if !end && self.last.is_some_and(|t| t.elapsed() < Duration::from_millis(150)) {
+            return;
+        }
+        self.last = Some(Instant::now());
+        let pct = if p.total > 0 { format!("{:5.1}%", p.done as f64 * 100.0 / p.total as f64) } else { "  …  ".into() };
+        print!("\r  {pct}  {}  {}/s            ", human(p.done), human(p.speed));
+        let _ = io::stdout().flush();
+    }
+}
+
+fn cmd_grab(home: &std::path::Path, args: &[String]) -> io::Result<()> {
+    let quality = Quality::parse(flag(args, "--quality").unwrap_or("hd"));
+    let dir = PathBuf::from(flag(args, "--dir").unwrap_or("BeamGrabs"));
+    let on = flag(args, "--on").map(with_port);
+    let skip: Vec<&str> = ["--quality", "--dir", "--on"].into_iter().filter_map(|f| flag(args, f)).collect();
+    let link = args
+        .iter()
+        .find(|a| !a.starts_with("--") && !skip.contains(&a.as_str()))
+        .and_then(|a| beam_node::grab::find_link(a))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "give a link, like  beam grab https://www.instagram.com/reel/…"))?;
+    check_link(&link).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let site = beam_node::grab::site_of(&link).map(|s| s.label()).unwrap_or("that site");
+
+    match on {
+        None => {
+            let y = beam_grab::YtDlp::new(home);
+            y.ensure(&mut |m| println!("{m}")).map_err(io::Error::other)?;
+            println!("Grabbing from {site}…");
+            let mut meter = GrabMeter::default();
+            let saved = y.grab(&link, quality, &dir, &mut |p| meter.show(&p), &AtomicBool::new(false)).map_err(io::Error::other)?;
+            println!("\nSaved {}", saved.display());
+        }
+        Some(addr) => {
+            let d = setup(home)?;
+            let tcp = dial(&addr)?;
+            println!("Asking {addr} to grab it from {site}…");
+            let mut meter = GrabMeter::default();
+            let mut transfer = Meter::new();
+            let (remote, report) = session::request_grab(
+                &d.tls,
+                tcp,
+                &d.me,
+                &link,
+                quality.code(),
+                &dir,
+                |stage, done, total, speed| {
+                    if stage == 0 {
+                        return;
+                    }
+                    meter.show(&GrabProgress { done, total, speed });
+                },
+                |p| transfer.show(p),
+            )?;
+            transfer.finish();
+            for p in &report.saved {
+                println!("{} grabbed it. Saved {}", remote.name, p.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_receive(d: &Device, home: &std::path::Path, args: &[String]) -> io::Result<()> {
     let dir = PathBuf::from(flag(args, "--dir").unwrap_or("BeamInbox"));
     let port: u16 = flag(args, "--port").and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
-    let mut host = Terminal { auto_yes: args.iter().any(|a| a == "--yes"), meter: Meter::new() };
+    let mut host = Terminal { auto_yes: args.iter().any(|a| a == "--yes"), meter: Meter::new(), grabber: beam_grab::YtDlp::new(home) };
     d.tls.set_pairing_open(args.iter().any(|a| a == "--pair"));
     let listener = TcpListener::bind(("0.0.0.0", port))?;
     println!("Beam is ready as \"{}\" ({}) on port {port}. Files go to {}", d.me.device_name, d.tls.fingerprint(), dir.display());
@@ -191,6 +296,8 @@ fn cmd_receive(d: &Device, args: &[String]) -> io::Result<()> {
                     println!("Saved {}", p.display());
                 }
             }
+            Ok(Served::Grabbed(r, p)) => println!("Sent {} to {}.", p.display(), r.name),
+            Ok(Served::GrabFailed(r, reason)) => println!("Told {} the grab didn't work: {reason}", r.name),
             Err(e) if beam_core::secure::is_not_paired(&e) => {
                 eprintln!("{from}: refused a device that is not paired with this one.")
             }

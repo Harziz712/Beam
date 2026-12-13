@@ -15,15 +15,19 @@
 //! | `ask-closed` | the question's id (answered or timed out)                       |
 //! | `progress`   | [`ProgressView`]                                                |
 //! | `finished`   | [`Finished`]: a sentence to show, and whether it went well      |
+//! | `grab`       | [`grab::GrabEvent`]: a video being grabbed from a link          |
 //!
 //! Questions block the connection that asked them until [`Node::answer`] is
 //! called, or until [`ASK_TIMEOUT`] passes, which counts as "no".
+
+pub mod grab;
 
 use beam_core::discovery::{self, Announce, Platform, DISCOVERY_PORT};
 use beam_core::frame::FileMeta;
 use beam_core::secure::{is_not_paired, DeviceKey, Fingerprint, Tls, TrustStore};
 use beam_core::session::{self, Host, Remote, Served};
 use beam_core::transfer::{self, Identity, Progress, Source};
+use grab::{GrabEvent, GrabProgress, Grabber, Quality, Site};
 use beam_core::DEFAULT_PORT;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -62,11 +66,14 @@ pub struct Config {
     pub port: u16,
     /// Announce and listen on the LAN. Off in tests.
     pub discovery: bool,
+    /// Let Grab take any http(s) link, not just the supported sites. Tests only:
+    /// it lets a paired device make this one fetch any address.
+    pub grab_any_link: bool,
 }
 
 impl Config {
     pub fn new(data_dir: PathBuf, inbox: PathBuf, device_name: String, platform: Platform) -> Config {
-        Config { data_dir, inbox, device_name, platform, port: DEFAULT_PORT, discovery: true }
+        Config { data_dir, inbox, device_name, platform, port: DEFAULT_PORT, discovery: true, grab_any_link: false }
     }
 }
 
@@ -75,10 +82,12 @@ pub trait Ui: Send + Sync + 'static {
     fn emit(&self, event: &str, payload: Value);
     /// A question is waiting: bring the window forward, or post a notification.
     fn attention(&self) {}
-    /// A file was received and checked. The app may move it somewhere else (Android
-    /// moves it into Downloads/Beam) and returns where it is now, as the string the
-    /// app will later need to open it.
-    fn file_received(&self, path: &Path) -> String {
+    /// A file was received and checked (or grabbed: `grabbed` is true for videos from
+    /// Grab). The app may move it somewhere else (Android moves files into
+    /// Downloads/Beam and grabbed videos into the Gallery) and returns where it is
+    /// now, as the string the app will later need to open it.
+    fn file_received(&self, path: &Path, grabbed: bool) -> String {
+        let _ = grabbed;
         path.display().to_string()
     }
 }
@@ -176,6 +185,8 @@ struct Inner {
     next_id: AtomicU64,
     received: Mutex<Vec<ReceivedView>>,
     stopped: AtomicBool,
+    grabber: Mutex<Option<Arc<dyn Grabber>>>,
+    grab_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
 }
 
 /// A running device. Cheap to clone; clones share everything.
@@ -206,6 +217,8 @@ impl Node {
                 next_id: AtomicU64::new(1),
                 received: Mutex::new(Vec::new()),
                 stopped: AtomicBool::new(false),
+                grabber: Mutex::new(None),
+                grab_cancels: Mutex::new(HashMap::new()),
             }),
         };
         node.start_listener();
@@ -376,6 +389,154 @@ impl Node {
         Ok(())
     }
 
+    // ----------------------------------------------------------------- grab
+
+    /// Let this device grab videos, for itself and for paired devices that ask.
+    pub fn set_grabber(&self, grabber: Arc<dyn Grabber>) {
+        *self.inner.grabber.lock().unwrap() = Some(grabber);
+    }
+
+    pub fn can_grab(&self) -> bool {
+        self.inner.grabber.lock().unwrap().is_some()
+    }
+
+    /// Grab a video on this device. Returns the job id at once; `grab` events follow.
+    pub fn grab_here(&self, link: &str, quality: Quality) -> Result<u64, String> {
+        let site = self.check_link(link)?;
+        let grabber = self.inner.grabber.lock().unwrap().clone().ok_or("This device can't grab videos.")?;
+        let (job, cancel) = self.new_grab_job();
+        let node = self.clone();
+        let link = link.to_string();
+        thread::spawn(move || {
+            let i = &node.inner;
+            node.emit_grab(GrabEvent::new(job, "here", None, site, "fetch"));
+            let mut last = Instant::now() - PROGRESS_EVERY;
+            let result = grabber.grab(&link, quality, &i.cfg.inbox, &mut |p: GrabProgress| {
+                if last.elapsed() >= PROGRESS_EVERY {
+                    last = Instant::now();
+                    let mut ev = GrabEvent::new(job, "here", None, site, "download");
+                    (ev.done, ev.total, ev.speed) = (p.done, p.total, p.speed);
+                    node.emit_grab(ev);
+                }
+            }, &cancel);
+            i.grab_cancels.lock().unwrap().remove(&job);
+            match result {
+                Ok(path) => {
+                    node.grab_finished(job, "here", None, site, &path);
+                }
+                Err(e) => node.grab_failed(job, "here", None, site, if cancel.load(Ordering::SeqCst) { "Cancelled.".into() } else { e }),
+            }
+        });
+        Ok(job)
+    }
+
+    /// Ask a paired device (`id`) to grab a video and Beam it here: "Download on: Laptop".
+    pub fn grab_on(&self, id: &str, link: &str, quality: Quality) -> Result<u64, String> {
+        let site = self.check_link(link)?;
+        let (name, addr) = self.resolve_send(id)?;
+        let (job, _) = self.new_grab_job();
+        let node = self.clone();
+        let link = link.to_string();
+        thread::spawn(move || {
+            let i = &node.inner;
+            let peer = Some(name.clone());
+            node.emit_grab(GrabEvent::new(job, "remote", peer.clone(), site, "fetch"));
+            let mut last = Instant::now() - PROGRESS_EVERY;
+            let mut last_in = Instant::now() - PROGRESS_EVERY;
+            let result = dial(addr).and_then(|tcp| {
+                session::request_grab(
+                    &i.tls,
+                    tcp,
+                    &i.me,
+                    &link,
+                    quality.code(),
+                    &i.cfg.inbox,
+                    |stage, done, total, speed| {
+                        if last.elapsed() >= PROGRESS_EVERY {
+                            last = Instant::now();
+                            let mut ev = GrabEvent::new(job, "remote", peer.clone(), site, if stage == 0 { "fetch" } else { "download" });
+                            (ev.done, ev.total, ev.speed) = (done, total, speed);
+                            node.emit_grab(ev);
+                        }
+                    },
+                    |p| {
+                        if last_in.elapsed() >= PROGRESS_EVERY || p.bytes_done == p.bytes_total {
+                            last_in = Instant::now();
+                            let mut ev = GrabEvent::new(job, "remote", peer.clone(), site, "transfer");
+                            (ev.done, ev.total) = (p.bytes_done, p.bytes_total);
+                            node.emit_grab(ev);
+                        }
+                    },
+                )
+            });
+            i.grab_cancels.lock().unwrap().remove(&job);
+            match result {
+                Ok((_, report)) if !report.saved.is_empty() => {
+                    node.grab_finished(job, "remote", peer, site, &report.saved[0]);
+                }
+                Ok(_) => node.grab_failed(job, "remote", peer, site, "The video didn't arrive.".into()),
+                Err(e) if e.kind() == io::ErrorKind::Other => node.grab_failed(job, "remote", peer, site, e.to_string()),
+                Err(e) => node.grab_failed(job, "remote", peer, site, sentence(&e)),
+            }
+        });
+        Ok(job)
+    }
+
+    /// Stop a grab running on this device.
+    pub fn cancel_grab(&self, job: u64) {
+        if let Some(flag) = self.inner.grab_cancels.lock().unwrap().get(&job) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn check_link(&self, link: &str) -> Result<Option<Site>, String> {
+        if self.inner.cfg.grab_any_link && (link.starts_with("http://") || link.starts_with("https://")) {
+            return Ok(grab::site_of(link));
+        }
+        grab::check_link(link).map(Some)
+    }
+
+    fn new_grab_job(&self) -> (u64, Arc<AtomicBool>) {
+        let job = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.inner.grab_cancels.lock().unwrap().insert(job, cancel.clone());
+        (job, cancel)
+    }
+
+    fn emit_grab(&self, ev: GrabEvent) {
+        self.inner.ui.emit("grab", to_json(&ev));
+    }
+
+    /// Record a grabbed file in Received, let the app move it, and tell the UI.
+    fn grab_finished(&self, job: u64, origin: &'static str, peer: Option<String>, site: Option<Site>, file: &Path) -> String {
+        let i = &self.inner;
+        let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let shown = if origin == "for" { file.display().to_string() } else { i.ui.file_received(file, true) };
+        let from = match (&peer, site) {
+            (Some(p), _) if origin == "remote" => format!("Grab · via {p}"),
+            (_, Some(s)) => format!("Grab · {}", s.label()),
+            _ => "Grab".to_string(),
+        };
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        {
+            let mut list = i.received.lock().unwrap();
+            list.insert(0, ReceivedView { name: name.clone(), path: shown.clone(), size, from, at });
+            list.truncate(RECEIVED_KEPT);
+        }
+        let mut ev = GrabEvent::new(job, origin, peer, site, "done");
+        (ev.name, ev.path, ev.size, ev.done, ev.total) = (Some(name), Some(shown.clone()), size, size, size);
+        self.emit_grab(ev);
+        self.push_state();
+        shown
+    }
+
+    fn grab_failed(&self, job: u64, origin: &'static str, peer: Option<String>, site: Option<Site>, message: String) {
+        let mut ev = GrabEvent::new(job, origin, peer, site, "error");
+        ev.message = Some(message);
+        self.emit_grab(ev);
+    }
+
     // ------------------------------------------------------------ internals
 
     fn set_pairing(&self, open: bool) {
@@ -460,7 +621,7 @@ impl Node {
     fn serve_one(&self, tcp: TcpStream) {
         let i = &self.inner;
         let ip = tcp.peer_addr().ok();
-        let mut host = NodeHost { node: self.clone(), last_progress: Instant::now() - PROGRESS_EVERY };
+        let mut host = NodeHost { node: self.clone(), last_progress: Instant::now() - PROGRESS_EVERY, grab_job: None };
         match session::serve(&i.tls, tcp, &i.me, &i.cfg.inbox, &mut host) {
             Ok(Served::Paired(r)) => {
                 if let Some(ip) = ip {
@@ -479,7 +640,7 @@ impl Node {
                 for p in &report.saved {
                     let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let path = i.ui.file_received(p);
+                    let path = i.ui.file_received(p, false);
                     items.push(ReceivedView { name, path, size, from: r.name.clone(), at });
                 }
                 {
@@ -492,6 +653,11 @@ impl Node {
                 let n = report.saved.len();
                 self.finished(true, format!("Received {n} file{} from {}.", plural(n), r.name));
             }
+            Ok(Served::Grabbed(r, path)) => {
+                let what = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.finished(true, format!("Grabbed {what} for {} and sent it over.", r.name));
+            }
+            Ok(Served::GrabFailed(r, reason)) => self.finished(false, format!("Couldn't grab that video for {}: {reason}", r.name)),
             // Strangers knocking are refused quietly; there is nothing for the user to do.
             Err(e) if is_not_paired(&e) || e.kind() == io::ErrorKind::PermissionDenied => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof || e.kind() == io::ErrorKind::ConnectionReset => {
@@ -570,9 +736,56 @@ impl Node {
 struct NodeHost {
     node: Node,
     last_progress: Instant,
+    /// The grab this connection is doing for the other device, if any.
+    grab_job: Option<(u64, Option<Site>)>,
 }
 
 impl Host for NodeHost {
+    fn grab(&mut self, remote: &Remote, link: &str, quality: u8, status: &mut dyn FnMut(u8, u64, u64, u64)) -> Result<PathBuf, String> {
+        let node = self.node.clone();
+        let site = node.check_link(link)?;
+        let grabber = node.inner.grabber.lock().unwrap().clone().ok_or("That device can't grab videos.")?;
+        let (job, cancel) = node.new_grab_job();
+        self.grab_job = Some((job, site));
+        let peer = Some(remote.name.clone());
+        node.emit_grab(GrabEvent::new(job, "for", peer.clone(), site, "fetch"));
+        status(0, 0, 0, 0);
+        let mut last = Instant::now() - PROGRESS_EVERY;
+        let result = grabber.grab(link, Quality::from_code(quality), &node.inner.cfg.inbox, &mut |p: GrabProgress| {
+            if last.elapsed() >= PROGRESS_EVERY {
+                last = Instant::now();
+                status(1, p.done, p.total, p.speed);
+                let mut ev = GrabEvent::new(job, "for", peer.clone(), site, "download");
+                (ev.done, ev.total, ev.speed) = (p.done, p.total, p.speed);
+                node.emit_grab(ev);
+            }
+        }, &cancel);
+        node.inner.grab_cancels.lock().unwrap().remove(&job);
+        match result {
+            Ok(path) => {
+                // Keep the PC's copy too, and show it in Received.
+                node.grab_finished(job, "for", peer, site, &path);
+                Ok(path)
+            }
+            Err(e) => {
+                node.grab_failed(job, "for", peer, site, e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    fn sent_progress(&mut self, remote: &Remote, p: &Progress) {
+        if self.last_progress.elapsed() < PROGRESS_EVERY && p.bytes_done < p.bytes_total {
+            return;
+        }
+        self.last_progress = Instant::now();
+        if let Some((job, site)) = self.grab_job {
+            let mut ev = GrabEvent::new(job, "for", Some(remote.name.clone()), site, "transfer");
+            (ev.done, ev.total) = (p.bytes_done, p.bytes_total);
+            self.node.emit_grab(ev);
+        }
+    }
+
     fn confirm_pairing(&mut self, remote: &Remote, words: [&'static str; 4]) -> bool {
         let from = remote.name.clone();
         self.node.ask(|id| Question::Pair { id, from, words, asked_by_them: true })
@@ -672,8 +885,8 @@ mod tests {
             self.events.lock().unwrap().push((event.to_string(), payload));
             self.changed.notify_all();
         }
-        fn file_received(&self, path: &Path) -> String {
-            format!("moved:{}", path.display())
+        fn file_received(&self, path: &Path, grabbed: bool) -> String {
+            format!("{}:{}", if grabbed { "gallery" } else { "moved" }, path.display())
         }
     }
 
@@ -702,6 +915,9 @@ mod tests {
     }
 
     fn device(name: &'static str, yes: bool) -> (Node, Arc<Robot>, PathBuf) {
+        // Ports are picked free; this keeps parallel tests from racing for the same one.
+        static PICK: Mutex<()> = Mutex::new(());
+        let _g = PICK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("beam-node-{}-{name}-{}", std::process::id(), free_port()));
         let _ = std::fs::remove_dir_all(&dir);
         let robot = Arc::new(Robot { name, node: Mutex::new(None), events: Mutex::new(Vec::new()), changed: Condvar::new(), yes });
@@ -775,5 +991,103 @@ mod tests {
         let stranger = DeviceKey::generate().unwrap().fingerprint().to_hex();
         assert!(phone.send(&stranger, vec![]).unwrap_err().contains("isn't paired"));
         assert!(phone.pair_with(None, Some("not an address")).is_err());
+    }
+
+    /// Stands in for yt-dlp: "downloads" 500 KB, or fails for a "private" link.
+    struct FakeGrabber;
+    impl Grabber for FakeGrabber {
+        fn grab(&self, link: &str, _q: Quality, dir: &Path, progress: &mut dyn FnMut(GrabProgress), _c: &AtomicBool) -> Result<PathBuf, String> {
+            if link.contains("private") {
+                return Err("This video is private.".into());
+            }
+            for k in 0..5u64 {
+                progress(GrabProgress { done: k * 100_000, total: 500_000, speed: 2_000_000 });
+                thread::sleep(Duration::from_millis(40));
+            }
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let p = dir.join("Reel by someone [abc].mp4");
+            std::fs::write(&p, vec![7u8; 500_000]).map_err(|e| e.to_string())?;
+            Ok(p)
+        }
+    }
+
+    impl Robot {
+        fn wait_grab(&self, stage: &str, origin: &str) -> Value {
+            let mut ev = self.events.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some((_, v)) = ev.iter().find(|(e, v)| e == "grab" && v["stage"] == stage && v["origin"] == origin) {
+                    return v.clone();
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "{}: no grab {stage}/{origin}: {:?}", self.name, *ev);
+                ev = self.changed.wait_timeout(ev, left).unwrap().0;
+            }
+        }
+    }
+
+    type TestDevice = (Node, Arc<Robot>, PathBuf);
+
+    fn paired_pair() -> (TestDevice, TestDevice) {
+        let pc = device("PC", true);
+        let phone = device("Phone", true);
+        pc.0.open_pairing();
+        phone.0.pair_with(None, Some(&format!("127.0.0.1:{}", pc.0.inner.cfg.port))).unwrap();
+        phone.1.wait_finished(1);
+        pc.1.wait_finished(1);
+        (pc, phone)
+    }
+
+    #[test]
+    fn phone_asks_the_laptop_to_grab_and_gets_the_video() {
+        let ((pc, pc_ui, pc_dir), (phone, phone_ui, phone_dir)) = paired_pair();
+        pc.set_grabber(Arc::new(FakeGrabber));
+        assert!(pc.can_grab() && !phone.can_grab());
+
+        phone.grab_on(&pc.fingerprint().to_hex(), "https://www.instagram.com/reel/abc/?igsh=x", Quality::Hd).unwrap();
+        let done = phone_ui.wait_grab("done", "remote");
+        assert_eq!(done["site"], "instagram");
+        assert_eq!(done["peer"], "PC");
+        assert_eq!(done["size"], 500_000);
+        assert!(done["path"].as_str().unwrap().starts_with("gallery:"), "grabbed videos go through the app's Gallery hook");
+        assert_eq!(std::fs::read(phone_dir.join("inbox").join("Reel by someone [abc].mp4")).unwrap().len(), 500_000);
+        phone_ui.wait_grab("download", "remote");
+        phone_ui.wait_grab("transfer", "remote");
+        assert_eq!(phone.state().received[0].from, "Grab · via PC");
+
+        // The laptop showed its side and kept a copy.
+        pc_ui.wait_grab("done", "for");
+        assert!(pc_dir.join("inbox").join("Reel by someone [abc].mp4").exists());
+    }
+
+    #[test]
+    fn a_failed_grab_tells_the_phone_why() {
+        let ((pc, _, _), (phone, phone_ui, _)) = paired_pair();
+        pc.set_grabber(Arc::new(FakeGrabber));
+        phone.grab_on(&pc.fingerprint().to_hex(), "https://x.com/someone/status/1/private", Quality::Sd).unwrap();
+        let err = phone_ui.wait_grab("error", "remote");
+        assert!(err["message"].as_str().unwrap().contains("private"), "{err}");
+    }
+
+    #[test]
+    fn a_laptop_without_grab_says_so() {
+        let ((pc, _, _), (phone, phone_ui, _)) = paired_pair();
+        phone.grab_on(&pc.fingerprint().to_hex(), "https://www.tiktok.com/@a/video/1", Quality::Hd).unwrap();
+        let err = phone_ui.wait_grab("error", "remote");
+        assert!(err["message"].as_str().unwrap().contains("can't grab"), "{err}");
+    }
+
+    #[test]
+    fn grab_here_and_link_checks() {
+        let (pc, pc_ui, pc_dir) = device("PC", true);
+        assert!(pc.grab_here("https://www.instagram.com/reel/abc/", Quality::Hd).unwrap_err().contains("can't grab"));
+        pc.set_grabber(Arc::new(FakeGrabber));
+        assert!(pc.grab_here("https://www.youtube.com/watch?v=x", Quality::Hd).unwrap_err().contains("Instagram, TikTok"));
+        assert!(pc.grab_here("http://192.168.1.1/", Quality::Hd).is_err());
+        pc.grab_here("https://fb.watch/abc/", Quality::Audio).unwrap();
+        let done = pc_ui.wait_grab("done", "here");
+        assert_eq!(done["site"], "facebook");
+        assert!(pc_dir.join("inbox").join("Reel by someone [abc].mp4").exists());
+        assert_eq!(pc.state().received[0].from, "Grab · Facebook");
     }
 }

@@ -2,7 +2,7 @@
 
 Your Android phone and Windows PC, one device. Files, clipboard, OTPs and laptop control, offline, on any Android.
 
-## What's here (milestone 3: the Android app)
+## What's here (milestone 4: Grab)
 
 | Folder | What it is |
 | --- | --- |
@@ -10,6 +10,7 @@ Your Android phone and Windows PC, one device. Files, clipboard, OTPs and laptop
 | `node/` | `beam-node`, a running device on top of the engine: pairing window, nearby devices, questions for the user, sending and receiving. Both apps use it, so they behave the same |
 | `apps/windows/` | Beam for Windows, a Tauri 2 tray app: pair a phone, drop files to send, accept incoming files |
 | `apps/android/` | Beam for Android: Kotlin + Jetpack Compose screens over the same Rust engine (`apps/android/rust`, loaded through JNI) |
+| `grab/` | `beam-grab`, the PC side of Grab: fetches the official yt-dlp release, checks its SHA-256, keeps it up to date, and turns its output into progress and plain-English errors |
 | `cli/` | `beam`, a command-line tool for testing pairing and transfers between machines |
 
 ## Install Beam on your phone (itel A70 or any Android 8+)
@@ -22,6 +23,16 @@ GitHub builds the app every time the code changes.
 4. Open Beam. Allow notifications. On the "Let Beam run in the background" card, tap **Open battery settings**, find Beam and choose **Don't optimise** (itel phones close background apps aggressively; without this your PC can't reach the phone when the screen is off).
 
 Each new test build installs over the old one and keeps your pairing.
+
+## Grab: save videos from links
+
+Copy a link from Instagram, TikTok, X, Threads or Facebook, open Beam's **Grab** tab and tap **Paste** (on the phone you can also Share the post straight to Beam). Pick 1080p, 720p or audio and tap **Grab it**.
+
+- **On the phone** the video goes to your Gallery under *Movies/Beam* (audio under *Music/Beam*).
+- **Download on: Laptop** asks your paired PC to download it with its faster connection and Beam it to the phone. The PC keeps a copy in *Downloads\Beam*.
+- **On the PC** the Grab tab saves to *Downloads\Beam*. The first grab downloads yt-dlp (about 18 MB) once.
+
+Public videos only: private posts, stories and anything behind a login are refused with a clear message. Only those five sites are accepted. Because of the downloader, Beam is shared as an APK and isn't going on Google Play.
 
 ## Pair your phone and PC
 
@@ -52,7 +63,7 @@ Windows 10 and 11 already include WebView2, which the app uses to draw its windo
 cargo test
 ```
 
-You should see `test result: ok. 27 passed` (the engine) and `3 passed` (two devices pairing and sending through `beam-node`). These include real TLS connections on your PC: paired devices transferring, strangers refused during the handshake, an impostor PC refused by the phone, pairing needing a "yes" on both screens, and a check that file names and contents never appear unencrypted on the wire.
+You should see `test result: ok. 27 passed` (the engine), `10 passed` (`beam-node`: two devices pairing, sending and grabbing for each other) and `4 passed` (`beam-grab`; it also runs a real download if yt-dlp is installed). These include real TLS connections on your PC: paired devices transferring, strangers refused during the handshake, an impostor PC refused by the phone, pairing needing a "yes" on both screens, and a check that file names and contents never appear unencrypted on the wire.
 
 Every push also builds the Android APK on GitHub and runs it in an Android emulator: the app pairs with the CLI (playing the PC), receives a file into Downloads/Beam, and shares it back to the PC through "Share → Beam", checking both copies are identical.
 
@@ -99,6 +110,8 @@ beam discover [--seconds N]                               list Beam devices on t
 beam devices                                              list paired devices
 beam forget <ID>                                          unpair a device
 beam id                                                   show this device's key fingerprint
+beam grab <LINK> [--quality hd|sd|audio] [--dir FOLDER]  download a video from a supported link
+beam grab --on <IP[:PORT]> <LINK>                         ask a paired device to grab it and send it here
 --home FOLDER                                             (any command) where this device's key lives
 ```
 

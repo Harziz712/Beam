@@ -7,3 +7,5 @@ license.workspace = true
 
 [dependencies]
 beam-core = { path = "../core" }
+beam-node = { path = "../node" }
+beam-grab = { path = "../grab" }

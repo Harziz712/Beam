@@ -1,0 +1,16 @@
+[package]
+name = "beam-grab"
+description = "Grab on desktops: runs yt-dlp to save videos from Instagram, TikTok, X, Threads and Facebook links."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+beam-core = { path = "../core" }
+beam-node = { path = "../node" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Only for fetching yt-dlp itself (and preview thumbnails). TLS via ring, like the rest of
+# Beam, trusting the certificates Windows trusts (so antivirus HTTPS scanning still works).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
