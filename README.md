@@ -2,13 +2,14 @@
 
 Your Android phone and Windows PC, one device. Files, clipboard, OTPs and laptop control, offline, on any Android.
 
-## What's here (milestone 4: Grab)
+## What's here (milestone 5: the hub, radar pairing, remote control and shared clipboard)
 
 | Folder | What it is |
 | --- | --- |
 | `core/` | `beam-core`, the protocol engine: wire format, TLS 1.3 pinned to paired keys, pairing words, LAN discovery, resumable file transfer with SHA-256 checks |
-| `node/` | `beam-node`, a running device on top of the engine: pairing window, nearby devices, questions for the user, sending and receiving. Both apps use it, so they behave the same |
-| `apps/windows/` | Beam for Windows, a Tauri 2 tray app: pair a phone, drop files to send, accept incoming files |
+| `node/` | `beam-node`, a running device on top of the engine: the radar (devices around), tap-to-pair, getting past Windows Firewall, questions for the user, sending, receiving, remote control and the shared clipboard. Both apps use it, so they behave the same |
+| `apps/windows/` | Beam for Windows, a Tauri 2 tray app: a hub with Transfer, Remote and Grab, the radar, and the PC side of remote control and clipboard sync |
+| `remote/` | `beam-remote`, the PC side of remote control (moves the mouse, types, media keys, lock/sleep/shut down) and of the shared clipboard |
 | `apps/android/` | Beam for Android: Kotlin + Jetpack Compose screens over the same Rust engine (`apps/android/rust`, loaded through JNI) |
 | `grab/` | `beam-grab`, the PC side of Grab: fetches the official yt-dlp release, checks its SHA-256, keeps it up to date, and turns its output into progress and plain-English errors |
 | `cli/` | `beam`, a command-line tool for testing pairing and transfers between machines |
@@ -36,12 +37,26 @@ Public videos only: private posts, stories and anything behind a login are refus
 
 ## Pair your phone and PC
 
-1. Phone and PC on the same Wi-Fi, or the PC connected to the phone's hotspot. No mobile data is used either way.
-2. On the PC, open Beam and click **Pair a phone**.
-3. On the phone, your PC appears under **Pair with your PC**: tap **Pair**. (If it doesn't appear, type the IP address Beam on the PC shows under **Pair a new device**.)
-4. Both screens show four words. If they match, confirm on both.
+1. Put both on the same Wi-Fi (or connect the PC to the phone's hotspot) and open Beam on both.
+2. Tap the radar button (top right) on either one. A circular scan looks for devices around; the other one pops up on it within a few seconds.
+3. Tap it. Both screens show the same four words: tap **They match** on both.
 
-Then: **Photos** or **Files** on the phone sends to the PC (`Downloads\Beam`); **Send files** or drag-and-drop on the PC sends to the phone (Downloads › Beam). You can also share straight to Beam from Gallery, WhatsApp or Files.
+No IP addresses to type. If Windows Firewall blocks Beam, pairing still works: the phone asks the PC (inside a discovery answer, which the firewall lets in) to connect out to it instead.
+
+## Remote: control your PC from the phone
+
+On the phone, open **Remote** from the home screen. The first time, the PC asks **Let … control this PC?**: click **Allow**.
+
+- **Touchpad:** move one finger to move the mouse, tap to click, hold then drag to drag, two fingers to scroll, two-finger tap to right-click. Shortcut chips for Esc, Tab, Alt+Tab, Copy, Paste, Undo, Show desktop and Start. The keyboard button types on the PC with the phone's keyboard.
+- **Media:** play/pause, previous, next, volume. The phone's volume buttons change the PC's volume while this screen is open.
+- **Slides:** a big Next button, Previous, Start (F5) and End. Volume buttons work too.
+- **Power:** lock, sleep, shut down (asks first).
+
+Turn it off any time on the PC's **Remote** page. Windows doesn't let other apps type into windows running as administrator.
+
+## Shared clipboard
+
+While the phone and PC are connected, text copied on the PC is on the phone's clipboard straight away (paste it, or find it in your keyboard's clipboard). Android only lets the app on screen read the clipboard, so text copied on the phone goes to the PC when you open Beam, or straight away if you use **Send clipboard** (in Beam, in its notification, or as a Quick Settings tile), or select text in any app and pick **Beam to PC**. Sharing any text to Beam does the same. Switch it off under **Shared clipboard** on either home screen.
 
 **Every connection is encrypted.** Devices pair once by comparing four words; after that, each refuses any device whose key it hasn't paired with, before a single file byte moves.
 
@@ -63,9 +78,9 @@ Windows 10 and 11 already include WebView2, which the app uses to draw its windo
 cargo test
 ```
 
-You should see `test result: ok. 27 passed` (the engine), `10 passed` (`beam-node`: two devices pairing, sending and grabbing for each other) and `4 passed` (`beam-grab`; it also runs a real download if yt-dlp is installed). These include real TLS connections on your PC: paired devices transferring, strangers refused during the handshake, an impostor PC refused by the phone, pairing needing a "yes" on both screens, and a check that file names and contents never appear unencrypted on the wire.
+You should see `test result: ok. 32 passed` (the engine), `11 passed` (`beam-node`: devices pairing, sending, grabbing for each other, and a PC behind a firewall being found, paired, sent to, sharing clipboards and remote-controlled), `4 passed` (`beam-grab`; it also runs a real download if yt-dlp is installed) and `1 passed` (`beam-remote`). These include real TLS connections on your PC: paired devices transferring, strangers refused during the handshake, an impostor PC refused by the phone, pairing needing a "yes" on both screens, and a check that file names and contents never appear unencrypted on the wire.
 
-Every push also builds the Android APK on GitHub and runs it in an Android emulator: the app pairs with the CLI (playing the PC), receives a file into Downloads/Beam, and shares it back to the PC through "Share → Beam", checking both copies are identical.
+Every push also builds the Android APK on GitHub and runs it in an Android emulator: the app finds the CLI (playing the PC) on the radar and pairs by tapping it, receives a file into Downloads/Beam, shares it back, grabs videos on the phone and through the PC, drives the PC with the touchpad, a click and play/pause, and shares clipboards both ways.
 
 ## Run the Windows app
 
@@ -85,10 +100,10 @@ The Android app comes next, so for now the CLI plays the phone. With the Windows
 cargo build --release -p beam
 
 # A pretend phone with its own key (kept in .\phone-test), ready to pair:
-.\target\release\beam.exe --home .\phone-test receive --pair --port 47900 --dir .\phone-inbox
+.\target\release\beam.exe --home .\phone-test receive --port 47900 --discovery-port 47831 --announce-to 127.0.0.1:47821 --dir .\phone-inbox
 ```
 
-1. In the Windows app, click **Pair a phone**. The pretend phone shows up under **Pair a new device**; click **Pair**. (If it doesn't appear within a few seconds, type `127.0.0.1:47900` in the IP box and click **Pair** there.)
+1. In the Windows app, open the radar (top right). The pretend phone appears on it; click it, and type `y` in the terminal when it shows the words.
 2. The app and the PowerShell window show the same four words. Click **They match** in the app and type `y` in PowerShell.
 3. **PC → phone:** click **Send files** (or drop files on the window). They land in `.\phone-inbox`.
 4. **Phone → PC:** in a second PowerShell window:
@@ -103,7 +118,10 @@ On two PCs on the same Wi-Fi or on your itel's hotspot, it's the same, without `
 ## CLI reference
 
 ```text
-beam receive [--dir FOLDER] [--port N] [--yes] [--pair]   wait for files; --pair also lets one new device pair
+beam receive [--dir FOLDER] [--port N] [--yes] [--control yes|log] [--clipboard]
+                                                          be a device: shows on radars, pairs, receives, can be controlled
+beam clip <IP[:PORT]> <TEXT>                              put text on a paired device's clipboard
+beam remote <IP[:PORT]> [TEXT]                            test remote control: circle the pointer, then type TEXT
 beam pair <IP[:PORT]>                                     pair with a device that is open for pairing
 beam send <IP[:PORT]> <FILE>...                           send files to a paired device
 beam discover [--seconds N]                               list Beam devices on this network
@@ -122,8 +140,8 @@ The CLI and the Windows app on one PC share the same key (`%APPDATA%\Beam`), so 
 ## How the security works
 
 - **One key per device.** On first run each device makes an Ed25519 key and saves it (`device.key`). Its fingerprint, the SHA-256 of the public key, is the device's ID everywhere.
-- **Pairing.** One device opens a two-minute pairing window; the other connects. Both screens show four words made from both keys. If someone on the network sat in the middle, the keys and therefore the words would differ. Only when both people confirm does each device save the other's fingerprint (`trusted.txt`).
-- **Every connection after that** is TLS 1.3 with a certificate on both sides. Each side's check passes only for a paired fingerprint, so unknown devices are cut off during the handshake. While the pairing window is open, unknown devices may finish the handshake, but the only thing they can do is ask to pair. The `Hello` message must also carry the same fingerprint as the certificate.
+- **Pairing.** You tap a device on the radar; it asks its user. Both screens show four words made from both keys. If someone on the network sat in the middle, the keys and therefore the words would differ. Only when both people confirm does each device save the other's fingerprint (`trusted.txt`).
+- **Every connection after that** is TLS 1.3 with a certificate on both sides. Each side's check passes only for a paired fingerprint, so unknown devices are cut off during the handshake. Unknown devices may finish the handshake, but the only thing they can do is ask to pair (one question at a time). Remote control also needs a one-time **Allow** on the PC, and can be switched off there. The `Hello` message must also carry the same fingerprint as the certificate.
 - TLS comes from `rustls` with the `ring` crypto library (it builds on Windows and the Android NDK without extra tools). TLS 1.2 and session resumption are turned off.
 
 ## Protocol in one paragraph
