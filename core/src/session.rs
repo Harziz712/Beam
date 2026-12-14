@@ -12,6 +12,7 @@
 
 use crate::frame::{bad, read_msg, write_msg, FileMeta, Message};
 use crate::pairing::confirmation_words;
+use crate::remote::InputEvent;
 use crate::secure::{is_not_paired, BeamStream, Connect, Fingerprint, Tls};
 use crate::transfer::{self, Identity, OutgoingFile, Progress, ReceiveReport, SendReport};
 use std::io;
@@ -43,6 +44,14 @@ pub trait Host {
     }
     /// Called while sending a grabbed video back.
     fn sent_progress(&mut self, _remote: &Remote, _p: &Progress) {}
+    /// A paired device shared its clipboard.
+    fn clipboard(&mut self, _remote: &Remote, _text: &str) {}
+    /// A paired device wants to control this one. `Err` is the sentence it sees.
+    fn allow_remote(&mut self, _remote: &Remote) -> Result<(), String> {
+        Err("That device can't be controlled.".into())
+    }
+    /// One remote-control action from the device allowed above.
+    fn input(&mut self, _remote: &Remote, _event: &InputEvent) {}
 }
 
 /// What one [`serve`] call ended with.
@@ -57,6 +66,10 @@ pub enum Served {
     Grabbed(Remote, PathBuf),
     /// A grab for the other device didn't work; they were told why.
     GrabFailed(Remote, String),
+    /// The other device shared its clipboard.
+    Clipboard(Remote),
+    /// A remote-control session ended (or was refused, with the reason).
+    RemoteEnded(Remote, Option<String>),
 }
 
 /// Serve one accepted TCP connection to the end.
@@ -119,7 +132,35 @@ pub fn serve(tls: &Tls, tcp: TcpStream, me: &Identity, inbox: &Path, host: &mut 
                 }
             }
         }
-        other => Err(bad(&format!("expected PairRequest, Offer or GrabRequest, got {other:?}"))),
+        Message::Clipboard { text } => {
+            if !tls.trust().is_trusted(&remote.key) {
+                return Err(denied(&format!("{} shared a clipboard without pairing first", remote.name)));
+            }
+            host.clipboard(&remote, &text);
+            write_msg(&mut s, &Message::Done)?;
+            Ok(Served::Clipboard(remote.clone()))
+        }
+        Message::RemoteOpen => {
+            if !tls.trust().is_trusted(&remote.key) {
+                let _ = write_msg(&mut s, &Message::RemoteReady { ok: false, reason: "not paired".into() });
+                return Err(denied(&format!("{} asked for remote control without pairing first", remote.name)));
+            }
+            if let Err(reason) = host.allow_remote(&remote) {
+                write_msg(&mut s, &Message::RemoteReady { ok: false, reason: reason.clone() })?;
+                return Ok(Served::RemoteEnded(remote.clone(), Some(reason)));
+            }
+            write_msg(&mut s, &Message::RemoteReady { ok: true, reason: String::new() })?;
+            // The phone pings every few seconds; silence this long means it's gone.
+            let _ = s.tcp().set_read_timeout(Some(std::time::Duration::from_secs(20)));
+            loop {
+                match read_msg(&mut s) {
+                    Ok(Message::Input { event }) => host.input(&remote, &event),
+                    Ok(other) => return Err(bad(&format!("expected Input, got {other:?}"))),
+                    Err(_) => return Ok(Served::RemoteEnded(remote.clone(), None)),
+                }
+            }
+        }
+        other => Err(bad(&format!("expected PairRequest, Offer, GrabRequest, Clipboard or RemoteOpen, got {other:?}"))),
     })();
     s.close();
     result
@@ -162,6 +203,62 @@ pub fn request_grab(
     })();
     s.close();
     result.map(|r| (remote, r))
+}
+
+/// Put `text` on a paired device's clipboard.
+pub fn send_clipboard(tls: &Tls, tcp: TcpStream, me: &Identity, text: &str) -> io::Result<Remote> {
+    let (mut s, remote) = open(tls, tls.connect(tcp, Connect::Paired), me).map_err(not_paired)?;
+    let result = write_msg(&mut s, &Message::Clipboard { text: text.to_string() }).and_then(|_| match read_msg(&mut s)? {
+        Message::Done => Ok(()),
+        other => Err(bad(&format!("expected Done, got {other:?}"))),
+    });
+    s.close();
+    result.map(|_| remote)
+}
+
+/// An open remote-control session: send inputs, then drop or [`RemoteLink::close`].
+pub struct RemoteLink {
+    s: BeamStream,
+    pub remote: Remote,
+}
+
+impl RemoteLink {
+    pub fn send(&mut self, event: InputEvent) -> io::Result<()> {
+        write_msg(&mut self.s, &Message::Input { event })
+    }
+    pub fn close(mut self) {
+        self.s.close();
+    }
+}
+
+/// Ask a paired device to let this one control it. Waits while the other device's
+/// user answers (the first time). `Err` with kind `PermissionDenied` carries their reason.
+pub fn open_remote(tls: &Tls, tcp: TcpStream, me: &Identity) -> io::Result<RemoteLink> {
+    let (mut s, remote) = open(tls, tls.connect(tcp, Connect::Paired), me).map_err(not_paired)?;
+    let answer = write_msg(&mut s, &Message::RemoteOpen).and_then(|_| read_msg(&mut s));
+    match answer {
+        Ok(Message::RemoteReady { ok: true, .. }) => Ok(RemoteLink { s, remote }),
+        Ok(Message::RemoteReady { ok: false, reason }) => {
+            s.close();
+            Err(denied(&reason))
+        }
+        Ok(other) => {
+            s.close();
+            Err(bad(&format!("expected RemoteReady, got {other:?}")))
+        }
+        Err(e) => {
+            s.close();
+            Err(e)
+        }
+    }
+}
+
+fn not_paired(e: io::Error) -> io::Error {
+    if is_not_paired(&e) {
+        denied("this device and that one are not paired. Pair them first")
+    } else {
+        e
+    }
 }
 
 /// Pair with a device whose pairing window is open. `confirm` shows the four words
@@ -503,6 +600,88 @@ mod tests {
         assert!(!has(b"Thermodynamics"), "file name visible on the wire");
         assert!(!has(b"Phone"), "device name visible on the wire");
         assert!(!has(&data[1000..1032]), "file contents visible on the wire");
+    }
+
+    /// Records clipboard and inputs; allows remote control if `allow`.
+    #[derive(Default)]
+    struct Controlled {
+        allow: bool,
+        clip: Option<String>,
+        inputs: Vec<InputEvent>,
+    }
+    impl Host for Controlled {
+        fn confirm_pairing(&mut self, _: &Remote, _: [&'static str; 4]) -> bool {
+            false
+        }
+        fn accept_offer(&mut self, _: &Remote, _: &[FileMeta]) -> bool {
+            false
+        }
+        fn clipboard(&mut self, _: &Remote, text: &str) {
+            self.clip = Some(text.into());
+        }
+        fn allow_remote(&mut self, _: &Remote) -> Result<(), String> {
+            if self.allow { Ok(()) } else { Err("Remote control is off on this PC.".into()) }
+        }
+        fn input(&mut self, _: &Remote, e: &InputEvent) {
+            self.inputs.push(e.clone());
+        }
+    }
+
+    fn serve_controlled(pc: Device, host: Controlled) -> (u16, thread::JoinHandle<(io::Result<Served>, Controlled)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let inbox = tmpdir("inbox");
+        let h = thread::spawn(move || {
+            let mut host = host;
+            let (tcp, _) = listener.accept().unwrap();
+            (serve(&pc.tls, tcp, &pc.me, &inbox, &mut host), host)
+        });
+        (port, h)
+    }
+
+    #[test]
+    fn clipboard_and_remote_control_between_paired_devices() {
+        use crate::remote::{Button, Press};
+        let (phone, pc) = (device("Phone"), device("PC"));
+        trust_each_other(&phone, &pc);
+        let pc2 = Device { tls: pc.tls.clone(), me: pc.me.clone() };
+        let pc3 = Device { tls: pc.tls.clone(), me: pc.me.clone() };
+
+        let (port, h) = serve_controlled(pc, Controlled::default());
+        send_clipboard(&phone.tls, connect(port), &phone.me, "OTP 482913").unwrap();
+        let (r, host) = h.join().unwrap();
+        assert!(matches!(r.unwrap(), Served::Clipboard(_)));
+        assert_eq!(host.clip.as_deref(), Some("OTP 482913"));
+
+        let (port, h) = serve_controlled(pc2, Controlled { allow: true, ..Default::default() });
+        let mut link = open_remote(&phone.tls, connect(port), &phone.me).unwrap();
+        assert_eq!(link.remote.name, "PC");
+        link.send(InputEvent::Move { dx: 5, dy: -7 }).unwrap();
+        link.send(InputEvent::Button { button: Button::Left, press: Press::Click }).unwrap();
+        link.send(InputEvent::Text { text: "hi".into() }).unwrap();
+        link.close();
+        let (r, host) = h.join().unwrap();
+        assert!(matches!(r.unwrap(), Served::RemoteEnded(_, None)));
+        assert_eq!(host.inputs.len(), 3);
+        assert_eq!(host.inputs[0], InputEvent::Move { dx: 5, dy: -7 });
+
+        let (port, h) = serve_controlled(pc3, Controlled::default());
+        let err = open_remote(&phone.tls, connect(port), &phone.me).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("off on this PC"));
+        let _ = h.join();
+    }
+
+    #[test]
+    fn strangers_cannot_control_or_share_clipboards() {
+        let (stranger, pc) = (device("Stranger"), device("PC"));
+        pc.tls.set_pairing_open(true); // even while pairing is allowed
+        stranger.tls.trust().add(pc.tls.fingerprint(), "PC").unwrap();
+        let (port, h) = serve_controlled(pc, Controlled { allow: true, ..Default::default() });
+        assert!(open_remote(&stranger.tls, connect(port), &stranger.me).is_err());
+        let (r, host) = h.join().unwrap();
+        assert!(r.is_err());
+        assert!(host.inputs.is_empty());
     }
 
     #[test]

@@ -12,6 +12,7 @@ tauri-build = { version = "2", features = [] }
 beam-core = { path = "../../../core" }
 beam-node = { path = "../../../node" }
 beam-grab = { path = "../../../grab" }
+beam-remote = { path = "../../../remote" }
 tauri-plugin-clipboard-manager = "2"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"

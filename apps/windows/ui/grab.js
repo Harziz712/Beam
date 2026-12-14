@@ -15,24 +15,16 @@ const G = {
   anyLink: false,    // test builds only: accept links from other sites
 };
 const SITES = ["instagram", "tiktok", "x", "threads", "facebook"];
-const SPARK = ["#FFB020", "#FF6B4A", "#8B5CF6", "#22D3EE"];
+const SPARK = ["#FFB020", "#FFC857", "#FFE3A3", "#E08A00"];
 
-// ---------------------------------------------------------------- tabs
+// ------------------------------------------------------------ shown
 
-function showTab(name) {
-  const grab = name === "grab";
-  $("tab-devices").setAttribute("aria-selected", String(!grab));
-  $("tab-grab").setAttribute("aria-selected", String(grab));
-  $("view-devices").hidden = grab;
-  $("view-grab").hidden = !grab;
-  if (grab) {
-    if (!G.setup) prepare();
-    renderRecent();
-    if (G.stage === "idle") $("g-link").focus();
-  }
+/** Called by app.js each time the Grab page opens. */
+function onGrabShown() {
+  if (!G.setup) prepare();
+  renderRecent();
+  if (G.stage === "idle") $("g-link").focus();
 }
-$("tab-devices").addEventListener("click", () => showTab("devices"));
-$("tab-grab").addEventListener("click", () => showTab("grab"));
 
 /** Fetch yt-dlp in the background the first time, so the first grab isn't slow. */
 function prepare() {

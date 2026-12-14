@@ -9,3 +9,5 @@ license.workspace = true
 beam-core = { path = "../core" }
 beam-node = { path = "../node" }
 beam-grab = { path = "../grab" }
+beam-remote = { path = "../remote" }
+serde_json = "1"

@@ -8,6 +8,11 @@
 //! onto it, and `grab` events for videos being grabbed (from the Grab tab, or for
 //! the phone when it asks this PC to download).
 //!
+//! The window is a hub: Transfer, Remote and Grab, plus a radar of the devices
+//! around. The phone can drive this PC (mouse, keyboard, media keys, lock, sleep,
+//! shut down) through `beam-remote`, after the user allows it once here, and the
+//! two clipboards stay in step while they're connected.
+//!
 //! Closing the window hides it to the tray, so the PC keeps receiving.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -27,7 +32,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 
 /// Node events go straight to the window.
-struct WindowUi(AppHandle);
+struct WindowUi(AppHandle, beam_remote::ClipboardWriter);
 
 impl Ui for WindowUi {
     fn emit(&self, event: &str, payload: Value) {
@@ -35,6 +40,10 @@ impl Ui for WindowUi {
     }
     fn attention(&self) {
         show_window(&self.0);
+    }
+    /// Text copied on the phone: put it on this PC's clipboard (and Win+V history).
+    fn clipboard(&self, text: &str) {
+        self.1.set(text);
     }
 }
 
@@ -56,6 +65,17 @@ fn get_state(node: State<'_, Node>) -> StateView {
 #[tauri::command]
 fn answer(node: State<'_, Node>, id: u64, yes: bool) {
     node.answer(id, yes);
+}
+
+/// `clip_sync` or `remote_allowed`.
+#[tauri::command]
+fn set_setting(node: State<'_, Node>, name: String, on: bool) -> Result<(), String> {
+    node.set_setting(&name, on)
+}
+
+#[tauri::command]
+fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
+    app.clipboard().write_text(text).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -222,9 +242,22 @@ fn main() {
             let ytdlp = Arc::new(YtDlp::new(&data));
             let mut cfg = Config::new(data, inbox, computer_name(), Platform::Windows);
             cfg.grab_any_link = any_link();
-            let node = Node::start(cfg, Arc::new(WindowUi(app.handle().clone())))?;
+            // Test hook (debug builds): also announce to these addresses.
+            if cfg!(debug_assertions) {
+                if let Ok(peers) = std::env::var("BEAM_ANNOUNCE_TO") {
+                    cfg.discovery_peers = peers.split(',').filter_map(|a| a.trim().parse().ok()).collect();
+                }
+            }
+            let node = Node::start(cfg, Arc::new(WindowUi(app.handle().clone(), beam_remote::ClipboardWriter::new())))?;
             // This PC can grab videos, for itself and for a paired phone that asks.
             node.set_grabber(ytdlp.clone());
+            // The phone can drive this PC once the user allows it.
+            node.set_controller(Arc::new(beam_remote::Desktop::new()));
+            // Whatever is copied here goes to the phone (while sharing is on).
+            let n = node.clone();
+            beam_remote::watch_clipboard(std::time::Duration::from_millis(600), move |text| {
+                n.share_clipboard(&text, false);
+            });
             app.manage(node);
             app.manage(ytdlp);
 
@@ -270,6 +303,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_state,
             answer,
+            set_setting,
+            copy_text,
             open_pairing,
             close_pairing,
             pair_with,

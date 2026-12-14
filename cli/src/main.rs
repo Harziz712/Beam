@@ -1,6 +1,9 @@
 //! `beam` test CLI. Every connection is TLS 1.3, pinned to paired keys.
 //!
-//!   beam receive [--dir FOLDER] [--port N] [--yes] [--pair]   wait for files; --pair also lets one new device pair
+//!   beam receive [--dir FOLDER] [--port N] [--yes] [--control yes|log] [--clipboard]
+//!                                                             be a device: phones find it, pair, send, control it
+//!   beam clip <IP[:PORT]> <TEXT>                              put text on a paired device's clipboard
+//!   beam remote <IP[:PORT]> [TEXT]                            test remote control: circle the pointer, type TEXT
 //!   beam pair <IP[:PORT]>                                     pair with a device running `receive --pair`
 //!   beam send <IP[:PORT]> <FILE>...                           send files to a paired device
 //!   beam discover [--seconds N]                               list Beam devices on this network
@@ -15,24 +18,25 @@
 //! Add `--home FOLDER` to any command to keep this device's key somewhere else, for
 //! example to run two separate "devices" on one PC.
 
-use beam_core::discovery::{self, Announce, Platform, DISCOVERY_PORT};
-use beam_core::frame::FileMeta;
+use beam_core::discovery::{self, Platform, DISCOVERY_PORT};
 use beam_core::secure::{DeviceKey, Fingerprint, Tls, TrustStore};
-use beam_core::session::{self, Host, Remote, Served};
+use beam_core::session;
 use beam_core::transfer::{self, Identity, Progress};
 use beam_core::DEFAULT_PORT;
 use beam_node::grab::{GrabProgress, Grabber, Quality};
 use std::io::{self, BufRead, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage:
-  beam receive [--dir FOLDER] [--port N] [--yes] [--pair]
+  beam receive [--dir FOLDER] [--port N] [--yes] [--control yes|log] [--clipboard]
+  beam clip <IP[:PORT]> <TEXT>
+  beam remote <IP[:PORT]> [TEXT]
   beam pair <IP[:PORT]>
   beam send <IP[:PORT]> <FILE>...
   beam discover [--seconds N]
@@ -47,7 +51,9 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let home = take_flag(&mut args, "--home").map(PathBuf::from).unwrap_or_else(beam_core::default_data_dir);
     let result = match args.first().map(String::as_str) {
-        Some("receive") => setup(&home).and_then(|d| cmd_receive(&d, &home, &args[1..])),
+        Some("receive") => cmd_receive(&home, &args[1..]),
+        Some("remote") if args.len() >= 2 => setup(&home).and_then(|d| cmd_remote(&d, &args[1], args.get(2).map(String::as_str))),
+        Some("clip") if args.len() == 3 => setup(&home).and_then(|d| cmd_clip(&d, &args[1], &args[2])),
         Some("pair") if args.len() == 2 => setup(&home).and_then(|d| cmd_pair(&d, &args[1])),
         Some("send") if args.len() >= 3 => setup(&home).and_then(|d| cmd_send(&d, &args[1..])),
         Some("discover") => cmd_discover(&args[1..]),
@@ -115,54 +121,6 @@ fn dial(addr: &str) -> io::Result<TcpStream> {
     TcpStream::connect_timeout(&target, Duration::from_secs(8)).map_err(|e| {
         io::Error::new(e.kind(), format!("can't reach {addr} ({e}). Is `beam receive` running there, on the same Wi-Fi or hotspot?"))
     })
-}
-
-/// Terminal answers for the receiving side.
-struct Terminal {
-    auto_yes: bool,
-    meter: Meter,
-    grabber: beam_grab::YtDlp,
-}
-
-impl Host for Terminal {
-    fn confirm_pairing(&mut self, remote: &Remote, words: [&'static str; 4]) -> bool {
-        println!("\n\"{}\" wants to pair with this device.", remote.name);
-        println!("Check that the other screen shows the same four words:\n");
-        println!("    {}\n", words.map(|w| w.to_uppercase()).join("  "));
-        ask("Do the words match? [y/N] ")
-    }
-
-    fn accept_offer(&mut self, remote: &Remote, files: &[FileMeta]) -> bool {
-        let total: u64 = files.iter().map(|f| f.size).sum();
-        println!("\n{} wants to send {} file(s), {}:", remote.name, files.len(), human(total));
-        for f in files {
-            println!("  {}  {}", f.name, human(f.size));
-        }
-        self.meter = Meter::new();
-        self.auto_yes || ask("Accept? [y/N] ")
-    }
-
-    fn progress(&mut self, _: &Remote, p: &Progress) {
-        self.meter.show(p);
-    }
-
-    fn grab(&mut self, remote: &Remote, link: &str, quality: u8, status: &mut dyn FnMut(u8, u64, u64, u64)) -> Result<PathBuf, String> {
-        check_link(link)?;
-        println!("\n{} asked this computer to grab {link}", remote.name);
-        status(0, 0, 0, 0);
-        let mut meter = GrabMeter::default();
-        let dir = std::env::temp_dir().join("beam-grabs");
-        let saved = self.grabber.grab(link, Quality::from_code(quality), &dir, &mut |p| {
-            meter.show(&p);
-            status(1, p.done, p.total, p.speed);
-        }, &AtomicBool::new(false));
-        println!();
-        match &saved {
-            Ok(p) => println!("Grabbed {}. Sending it to {}…", p.display(), remote.name),
-            Err(e) => println!("Couldn't grab it: {e}"),
-        }
-        saved
-    }
 }
 
 /// Grab only takes the supported sites, unless `BEAM_GRAB_ANY_LINK=1` (for tests).
@@ -243,71 +201,145 @@ fn cmd_grab(home: &std::path::Path, args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-fn cmd_receive(d: &Device, home: &std::path::Path, args: &[String]) -> io::Result<()> {
-    let dir = PathBuf::from(flag(args, "--dir").unwrap_or("BeamInbox"));
-    let port: u16 = flag(args, "--port").and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
-    let mut host = Terminal { auto_yes: args.iter().any(|a| a == "--yes"), meter: Meter::new(), grabber: beam_grab::YtDlp::new(home) };
-    d.tls.set_pairing_open(args.iter().any(|a| a == "--pair"));
-    let listener = TcpListener::bind(("0.0.0.0", port))?;
-    println!("Beam is ready as \"{}\" ({}) on port {port}. Files go to {}", d.me.device_name, d.tls.fingerprint(), dir.display());
-    if d.tls.pairing_open() {
-        println!("Pairing is open: on the other device run  beam pair <this PC's IP>");
-    } else if d.tls.trust().list().is_empty() {
-        println!("No devices are paired yet, so nobody can send. Run  beam receive --pair  to pair one.");
-    }
-    println!("Waiting. Press Ctrl+C to stop.");
+/// What `beam receive` prints, and how it answers questions.
+struct Console {
+    auto_yes: bool,
+    node: std::sync::Mutex<Option<beam_node::Node>>,
+    clipboard: Option<beam_remote::ClipboardWriter>,
+}
 
-    // Announce ourselves every 2 s so `beam discover` and the apps can find us.
-    let running = Arc::new(AtomicBool::new(true));
-    {
-        let running = running.clone();
-        let a = Announce { device_id: d.me.device_id.clone(), device_name: d.me.device_name.clone(), port, platform: platform() };
-        thread::spawn(move || {
-            while running.load(Ordering::Relaxed) {
-                let _ = discovery::announce(&a);
-                thread::sleep(Duration::from_secs(2));
+impl beam_node::Ui for Console {
+    fn emit(&self, event: &str, v: serde_json::Value) {
+        match event {
+            "ask" => {
+                let id = v["id"].as_u64().unwrap_or(0);
+                let from = v["from"].as_str().unwrap_or("?").to_string();
+                let q = match v["kind"].as_str() {
+                    Some("pair") => {
+                        let words: Vec<String> = v["words"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).map(str::to_uppercase).collect();
+                        println!("\n\"{from}\" wants to pair with this device. Its screen should show:\n\n    {}\n", words.join("  "));
+                        "Do the words match? [y/N] ".to_string()
+                    }
+                    Some("offer") => {
+                        let n = v["files"].as_array().map(|a| a.len()).unwrap_or(0);
+                        println!("\n{from} wants to send {n} file(s), {}.", human(v["total"].as_u64().unwrap_or(0)));
+                        "Accept? [y/N] ".to_string()
+                    }
+                    Some("remote") => {
+                        println!("\n{from} wants to control this computer's mouse and keyboard.");
+                        "Allow? [y/N] ".to_string()
+                    }
+                    _ => return,
+                };
+                let node = self.node.lock().unwrap().clone();
+                let auto = self.auto_yes;
+                thread::spawn(move || {
+                    let yes = auto || ask(&q);
+                    if auto {
+                        println!("{q}y (--yes)");
+                    }
+                    if let Some(n) = node {
+                        n.answer(id, yes);
+                    }
+                });
             }
-        });
-    }
-
-    for conn in listener.incoming() {
-        let tcp = match conn {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("connection failed: {e}");
-                continue;
-            }
-        };
-        let from = tcp.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
-        match session::serve(&d.tls, tcp, &d.me, &dir, &mut host) {
-            Ok(Served::Paired(r)) => {
-                println!("Paired with {} ({}). It can now send to this device.", r.name, r.key);
-                d.tls.set_pairing_open(false);
-                println!("Pairing is closed again.");
-            }
-            Ok(Served::PairingDeclined(r)) => println!("Not paired with {}: the words were not confirmed on both screens.", r.name),
-            Ok(Served::Received(_, r)) if r.declined => println!("Declined."),
-            Ok(Served::Received(_, r)) => {
-                host.meter.finish();
-                if r.bytes_resumed > 0 {
-                    println!("Picked up {} from an earlier attempt.", human(r.bytes_resumed));
-                }
-                for p in &r.saved {
-                    println!("Saved {}", p.display());
+            "finished" => println!("{}", v["message"].as_str().unwrap_or("")),
+            "progress" if v["direction"] == "in" || v["direction"] == "out" => {
+                let (done, total) = (v["done"].as_u64().unwrap_or(0), v["total"].as_u64().unwrap_or(0));
+                if total > 0 {
+                    print!("\r  {} {} of {}   ", v["file"].as_str().unwrap_or(""), human(done), human(total));
+                    let _ = io::stdout().flush();
                 }
             }
-            Ok(Served::Grabbed(r, p)) => println!("Sent {} to {}.", p.display(), r.name),
-            Ok(Served::GrabFailed(r, reason)) => println!("Told {} the grab didn't work: {reason}", r.name),
-            Err(e) if beam_core::secure::is_not_paired(&e) => {
-                eprintln!("{from}: refused a device that is not paired with this one.")
-            }
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                eprintln!("\nTransfer stopped: {from} disconnected. Send again to resume.")
-            }
-            Err(e) => eprintln!("\n{from}: {e}"),
+            "clip" if v["direction"] == "out" => println!("Clipboard sent to {}: {:?}", v["peer"].as_str().unwrap_or("?"), v["text"].as_str().unwrap_or("")),
+            "clip" => println!("Clipboard from {}: {:?}", v["peer"].as_str().unwrap_or("?"), v["text"].as_str().unwrap_or("")),
+            "remote" if v["state"] == "controlled" => println!("{} is controlling this computer.", v["peer"].as_str().unwrap_or("?")),
+            "grab" if v["origin"] == "for" && v["stage"] == "fetch" => println!("Grabbing a video for {}…", v["peer"].as_str().unwrap_or("?")),
+            _ => {}
         }
     }
-    running.store(false, Ordering::Relaxed);
+
+    fn file_received(&self, path: &std::path::Path, _grabbed: bool) -> String {
+        println!("\nSaved {}", path.display());
+        path.display().to_string()
+    }
+
+    fn clipboard(&self, text: &str) {
+        if let Some(c) = &self.clipboard {
+            c.set(text);
+        }
+    }
+}
+
+fn cmd_receive(home: &std::path::Path, args: &[String]) -> io::Result<()> {
+    let dir = PathBuf::from(flag(args, "--dir").unwrap_or("BeamInbox"));
+    let port: u16 = flag(args, "--port").and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
+    let control = flag(args, "--control");
+    let name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "This computer".into());
+    let mut cfg = beam_node::Config::new(home.to_path_buf(), dir.clone(), name, platform());
+    cfg.port = port;
+    cfg.grab_any_link = std::env::var("BEAM_GRAB_ANY_LINK").is_ok_and(|v| v == "1");
+    if let Some(p) = flag(args, "--discovery-port").and_then(|p| p.parse::<u16>().ok()) {
+        cfg.discovery_bind = std::net::SocketAddr::from(([0, 0, 0, 0], p));
+    }
+    // Extra places to announce to, e.g. an Android emulator's forwarded port.
+    cfg.discovery_peers = flag(args, "--announce-to").unwrap_or("").split(',').filter_map(|a| a.trim().parse().ok()).collect();
+    let console = Arc::new(Console {
+        auto_yes: args.iter().any(|a| a == "--yes"),
+        node: std::sync::Mutex::new(None),
+        clipboard: args.iter().any(|a| a == "--clipboard").then(beam_remote::ClipboardWriter::new),
+    });
+    let node = beam_node::Node::start(cfg, console.clone())?;
+    *console.node.lock().unwrap() = Some(node.clone());
+    node.set_grabber(Arc::new(beam_grab::YtDlp::new(home)));
+    match control {
+        Some("log") => node.set_controller(Arc::new(beam_remote::Desktop::with_log(Some(Box::new(|l| println!("remote: {l}")))))),
+        Some("yes") => node.set_controller(Arc::new(beam_remote::Desktop::new())),
+        _ => {}
+    }
+    if args.iter().any(|a| a == "--clipboard") {
+        let n = node.clone();
+        beam_remote::watch_clipboard(Duration::from_millis(700), move |text| {
+            n.share_clipboard(&text, false);
+        });
+    }
+    if let Some(e) = node.state().listen_error {
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, e));
+    }
+    println!("Beam is ready as \"{}\" ({}) on port {port}. Files go to {}", node.state().me, node.fingerprint(), dir.display());
+    println!("Nearby phones see it on their radar; tap it there to pair.{}", if control.is_some() { " Remote control is on." } else { "" });
+    println!("Waiting. Press Ctrl+C to stop.");
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// Drive a paired PC for a few seconds: a small circle with the pointer, then type `text`.
+fn cmd_remote(d: &Device, addr: &str, text: Option<&str>) -> io::Result<()> {
+    use beam_core::remote::InputEvent;
+    let tcp = dial(&with_port(addr))?;
+    println!("Asking to control it (accept on the other screen the first time)…");
+    let mut link = session::open_remote(&d.tls, tcp, &d.me)?;
+    println!("Controlling {}.", link.remote.name);
+    for i in 0..60 {
+        let a = i as f64 / 60.0 * std::f64::consts::TAU;
+        link.send(InputEvent::Move { dx: (a.cos() * 8.0) as i16, dy: (a.sin() * 8.0) as i16 })?;
+        thread::sleep(Duration::from_millis(16));
+    }
+    if let Some(t) = text {
+        link.send(InputEvent::Text { text: t.to_string() })?;
+    }
+    thread::sleep(Duration::from_millis(1500));
+    link.close();
+    println!("Done.");
+    Ok(())
+}
+
+/// Put text on a paired device's clipboard.
+fn cmd_clip(d: &Device, addr: &str, text: &str) -> io::Result<()> {
+    let tcp = dial(&with_port(addr))?;
+    let r = session::send_clipboard(&d.tls, tcp, &d.me, text)?;
+    println!("Copied to {}'s clipboard.", r.name);
     Ok(())
 }
 

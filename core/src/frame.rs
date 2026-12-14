@@ -4,6 +4,7 @@
 //! where `length` counts the type byte plus the payload. Integers are big-endian;
 //! strings and byte blobs are prefixed with a u32 length.
 
+use crate::remote::InputEvent;
 use std::io::{self, Read, Write};
 
 /// Protocol version sent in `Hello`. Bump on any breaking change.
@@ -49,6 +50,14 @@ pub enum Message {
     /// The grab didn't work; a sentence for the user. On success the grabbing
     /// device sends a normal `Offer` with the video instead.
     GrabFailed { reason: String },
+    /// "Let me control your mouse and keyboard." Only from a paired device.
+    RemoteOpen,
+    /// The answer to `RemoteOpen`. If `ok`, `Input`s may follow until the phone closes.
+    RemoteReady { ok: bool, reason: String },
+    /// One remote-control action. See [`crate::remote`].
+    Input { event: InputEvent },
+    /// Generic "done" for one-shot requests such as `Clipboard`.
+    Done,
 }
 
 impl Message {
@@ -68,6 +77,10 @@ impl Message {
             Message::GrabRequest { .. } => 12,
             Message::GrabStatus { .. } => 13,
             Message::GrabFailed { .. } => 14,
+            Message::RemoteOpen => 15,
+            Message::RemoteReady { .. } => 16,
+            Message::Input { .. } => 17,
+            Message::Done => 18,
         }
     }
 
@@ -121,6 +134,12 @@ impl Message {
                 p.extend_from_slice(&speed.to_be_bytes());
             }
             Message::GrabFailed { reason } => put_str(&mut p, reason),
+            Message::RemoteOpen | Message::Done => {}
+            Message::RemoteReady { ok, reason } => {
+                p.push(*ok as u8);
+                put_str(&mut p, reason);
+            }
+            Message::Input { event } => event.encode(&mut p),
         }
         let mut out = Vec::with_capacity(p.len() + 5);
         out.extend_from_slice(&((p.len() + 1) as u32).to_be_bytes());
@@ -162,6 +181,14 @@ impl Message {
             12 => Message::GrabRequest { url: r.string()?, quality: r.u8()? },
             13 => Message::GrabStatus { stage: r.u8()?, done: r.u64()?, total: r.u64()?, speed: r.u64()? },
             14 => Message::GrabFailed { reason: r.string()? },
+            15 => Message::RemoteOpen,
+            16 => Message::RemoteReady { ok: r.u8()? != 0, reason: r.string()? },
+            17 => {
+                let event = InputEvent::decode(&payload[r.pos..])?;
+                r.pos = payload.len();
+                Message::Input { event }
+            }
+            18 => Message::Done,
             t => return Err(bad(&format!("unknown message type {t}"))),
         };
         if r.pos != payload.len() {
@@ -277,6 +304,10 @@ mod tests {
         roundtrip(Message::GrabRequest { url: "https://www.instagram.com/reel/abc/".into(), quality: 1 });
         roundtrip(Message::GrabStatus { stage: 1, done: 5_000_000, total: 18_000_000, speed: 6_400_000 });
         roundtrip(Message::GrabFailed { reason: "private video".into() });
+        roundtrip(Message::RemoteOpen);
+        roundtrip(Message::RemoteReady { ok: false, reason: "Not allowed".into() });
+        roundtrip(Message::Input { event: InputEvent::Move { dx: 3, dy: -4 } });
+        roundtrip(Message::Done);
     }
 
     #[test]

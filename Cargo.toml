@@ -1,8 +1,8 @@
 [workspace]
-members = ["core", "node", "grab", "cli", "apps/windows/src-tauri", "apps/android/rust"]
+members = ["core", "node", "grab", "remote", "cli", "apps/windows/src-tauri", "apps/android/rust"]
 # `cargo test` / `cargo build` at the root stay fast and skip the app; build the app with
 # `cargo run -p beam-windows`; the Android library is built by `cargo ndk` (see README).
-default-members = ["core", "node", "grab", "cli"]
+default-members = ["core", "node", "grab", "remote", "cli"]
 resolver = "2"
 
 [workspace.package]

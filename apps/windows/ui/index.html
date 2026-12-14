@@ -10,60 +10,88 @@
 <div class="app">
 
   <header class="top">
-    <img class="logo" src="logo.png" width="22" height="22" alt="">
-    <span class="brand">Beam</span>
+    <button class="back" id="back" type="button" aria-label="Back to home" hidden><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></svg></button>
+    <img class="logo" id="logo" src="logo.png" width="22" height="22" alt="">
+    <span class="brand" id="title">Beam</span>
     <span class="me" id="me" title="This PC's name and key ID"></span>
+    <button class="icon-btn" id="open-radar" type="button" aria-label="Find devices"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4M19 5a10 10 0 0 1 0 14M5 19A10 10 0 0 1 5 5"/></svg></button>
   </header>
-
-  <nav class="tabs" role="tablist" aria-label="Beam">
-    <button class="tab" role="tab" id="tab-devices" aria-selected="true" aria-controls="view-devices" type="button">Devices</button>
-    <button class="tab" role="tab" id="tab-grab" aria-selected="false" aria-controls="view-grab" type="button">Grab</button>
-  </nav>
 
   <div class="g-for card" id="g-for" hidden aria-live="polite">
     <div class="row-head"><span class="strong" id="g-for-title"></span><span class="mono" id="g-for-pct"></span></div>
     <div class="bar"><span id="g-for-fill"></span></div>
   </div>
 
-  <main id="view-devices" role="tabpanel" aria-labelledby="tab-devices">
+  <!-- Home: the three apps inside Beam -->
+  <main id="view-hub" class="hub">
     <div class="alert" id="alert" role="alert" hidden></div>
+    <button class="link-card" id="hub-link" type="button">
+      <span class="pulse" aria-hidden="true"><i></i></span>
+      <span class="text">
+        <span class="name" id="hub-link-title">Looking for your phone…</span>
+        <span class="sub" id="hub-link-sub">Tap to open the radar</span>
+      </span>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+    </button>
 
-    <!-- Paired devices, or the first-run card -->
+    <div class="tiles">
+      <button class="tile" id="tile-transfer" type="button" data-go="transfer" style="--i:0">
+        <span class="tile-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h11l-3-3M17 17H6l3 3"/></svg></span>
+        <span class="tile-name">Transfer</span>
+        <span class="tile-sub" id="tile-transfer-sub">Files both ways, no data used</span>
+      </button>
+      <button class="tile" id="tile-remote" type="button" data-go="remote" style="--i:1">
+        <span class="tile-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="5"/><path d="M12 6v4"/></svg></span>
+        <span class="tile-name">Remote</span>
+        <span class="tile-sub" id="tile-remote-sub">Your phone drives this PC</span>
+      </button>
+      <button class="tile" id="tile-grab" type="button" data-go="grab" style="--i:2">
+        <span class="tile-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12M6 11l6 6 6-6M5 20h14"/></svg></span>
+        <span class="tile-name">Grab</span>
+        <span class="tile-sub">Save videos from links</span>
+      </button>
+      <div class="tile soon" style="--i:3" aria-label="More coming soon">
+        <span class="tile-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></span>
+        <span class="tile-name">More soon</span>
+        <span class="tile-sub">Notifications, SMS, OTPs</span>
+      </div>
+    </div>
+
+    <section class="clip" aria-labelledby="clip-title">
+      <div class="row-head">
+        <h2 id="clip-title">Shared clipboard</h2>
+        <label class="switch"><input type="checkbox" id="clip-sync"><span aria-hidden="true"></span><span class="sr">Share clipboard with your phone</span></label>
+      </div>
+      <div class="clip-card" id="clip-card">
+        <span class="clip-dir" id="clip-dir" aria-hidden="true"></span>
+        <div class="text">
+          <div class="clip-text" id="clip-text">Copy something on either device and it's ready to paste on the other.</div>
+          <div class="sub" id="clip-sub"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Radar: find devices around and tap one to pair -->
+  <main id="view-radar" class="radar-view" hidden>
+    <div class="radar" id="radar" aria-label="Devices around this PC">
+      <div class="radar-rings" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div class="radar-sweep" aria-hidden="true"></div>
+      <div class="radar-me" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+      </div>
+      <div class="radar-blips" id="radar-blips"></div>
+    </div>
+    <p class="radar-hint" id="radar-hint">Open Beam on your phone, on the same Wi-Fi as this PC (or connect this PC to your phone's hotspot). It appears here. Tap it to pair.</p>
     <section aria-labelledby="devices-title">
-      <div class="row-head">
-        <h2 id="devices-title">Your devices</h2>
-        <button class="link" id="pair-new" type="button">Pair new device</button>
-      </div>
+      <h2 id="devices-title">Paired</h2>
       <div class="list" id="devices"></div>
-      <div class="card empty" id="no-devices" hidden>
-        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#FFB020" stroke-width="1.8" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/></svg>
-        <div>
-          <div class="strong">Pair your phone</div>
-          <div class="muted">Pairing happens once. After that, files go straight between your phone and this PC, encrypted, with no internet needed.</div>
-        </div>
-        <button class="primary" id="pair-first" type="button">Pair a phone</button>
-      </div>
+      <div class="muted small" id="no-devices">Nothing paired yet.</div>
     </section>
+  </main>
 
-    <!-- Pairing window -->
-    <section class="card pairing" id="pairing" hidden aria-labelledby="pairing-title">
-      <div class="row-head">
-        <h2 id="pairing-title">Pair a new device</h2>
-        <span class="muted small" id="pairing-left"></span>
-      </div>
-      <p class="muted">On your phone, open Beam and tap <strong id="pairing-me"></strong>. Both screens will show four words to check.</p>
-      <p class="muted small" id="pairing-ip"></p>
-      <div class="list" id="nearby"></div>
-      <form class="by-ip" id="by-ip">
-        <label for="ip">Or pair using the phone's IP address</label>
-        <div class="by-ip-row">
-          <input id="ip" name="ip" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="192.168.43.1">
-          <button class="secondary" type="submit">Pair</button>
-        </div>
-      </form>
-      <button class="link" id="pairing-cancel" type="button">Stop pairing</button>
-    </section>
-
+  <!-- Transfer -->
+  <main id="view-transfer" hidden>
     <!-- Drop zone -->
     <button class="drop" id="drop" type="button">
       <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#FFB020" stroke-width="1.8" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
@@ -92,7 +120,39 @@
     </section>
   </main>
 
-  <main id="view-grab" class="grab" role="tabpanel" aria-labelledby="tab-grab" hidden>
+  <!-- Remote: let the phone control this PC -->
+  <main id="view-remote" class="remote-view" hidden>
+    <div class="remote-hero" id="remote-hero" data-live="no">
+      <div class="rh-phone" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="2" width="10" height="20" rx="3"/><path d="M11 18h2"/></svg></div>
+      <div class="rh-waves" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div class="rh-pc" aria-hidden="true"><svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div>
+    </div>
+    <div class="remote-status">
+      <div class="g-title" id="remote-title">Ready for your phone</div>
+      <div class="muted small" id="remote-sub">Open Beam on your phone and tap Remote.</div>
+    </div>
+    <div class="card setting">
+      <div class="text">
+        <div class="strong">Let paired phones control this PC</div>
+        <div class="muted small">The first time each phone connects, Beam asks you here.</div>
+      </div>
+      <label class="switch"><input type="checkbox" id="remote-allowed"><span aria-hidden="true"></span><span class="sr">Let paired phones control this PC</span></label>
+    </div>
+    <section aria-labelledby="remote-can">
+      <h2 id="remote-can">From your phone you can</h2>
+      <div class="can-grid">
+        <div><b>Touchpad</b><span>Move, tap to click, two fingers to scroll</span></div>
+        <div><b>Keyboard</b><span>Type with your phone's keyboard</span></div>
+        <div><b>Media</b><span>Play, pause, skip, volume</span></div>
+        <div><b>Slides</b><span>Next and previous, with volume keys too</span></div>
+        <div><b>Power</b><span>Lock, sleep or shut down this PC</span></div>
+        <div><b>Shortcuts</b><span>Copy, paste, Alt+Tab, show desktop</span></div>
+      </div>
+      <p class="muted small">Windows doesn't let other apps type into windows that run as administrator, so those ignore the remote.</p>
+    </section>
+  </main>
+
+  <main id="view-grab" class="grab" hidden>
     <form class="capsule" id="g-form" data-mode="idle">
       <div class="cap-glow" aria-hidden="true"></div>
       <div class="cap-ring" aria-hidden="true"></div>
