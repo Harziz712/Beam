@@ -20,7 +20,7 @@ shot() { adb exec-out screencap -p > "/tmp/shots/$1.png" 2>/dev/null || true; }
 dump_shots() {  # screenshots go into the log as base64, between markers
   for f in /tmp/shots/*.png; do [ -s "$f" ] || continue; echo "SHOT $(basename "$f")"; base64 -w 0 "$f"; echo; echo "ENDSHOT"; done
 }
-fail() { echo "SMOKE TEST FAILED: $*"; shot zz-failure; dump_shots; adb logcat -d | grep -iE "beam|AndroidRuntime|FATAL" | tail -80; exit 1; }
+fail() { echo "SMOKE TEST FAILED: $*"; echo "---- PC log"; tr '\r' '\n' < /tmp/pc.log 2>/dev/null | tail -30; shot zz-failure; dump_shots; adb logcat -d | grep -iE "beam|AndroidRuntime|FATAL" | tail -80; exit 1; }
 
 screen() {  # print the visible text, and keep the dump for tap()
   adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
@@ -117,6 +117,10 @@ adb shell pm grant $PKG android.permission.POST_NOTIFICATIONS || true
 adb shell dumpsys deviceidle whitelist +$PKG >/dev/null || true   # hides the battery card
 # Test switch (debug builds only): let Grab take the test server's links.
 adb shell "run-as $PKG mkdir -p files" && adb shell "run-as $PKG touch files/grab-any-link" || fail "couldn't set the grab test switch"
+# Test switch: the phone also announces straight to the host's "PC" (10.0.2.2:47831);
+# the PC's answers come back through the emulator's NAT, so it shows on the radar.
+adb shell "run-as $PKG sh -c 'echo 10.0.2.2:47831 > files/announce-to'" || adb shell "echo 10.0.2.2:47831 | run-as $PKG tee files/announce-to" || fail "couldn't set the discovery test switch"
+adb shell "run-as $PKG cat files/announce-to"
 
 # A pretend video site on this machine (10.0.2.2 from inside the emulator).
 mkdir -p /tmp/site

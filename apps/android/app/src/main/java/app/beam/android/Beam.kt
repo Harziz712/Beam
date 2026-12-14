@@ -92,7 +92,9 @@ object Beam : BeamListener {
         val data = File(app.filesDir, "beam").apply { mkdirs() }
         val inbox = (app.getExternalFilesDir("incoming") ?: File(app.filesDir, "incoming")).apply { mkdirs() }
         Grab.attach(app)
-        val error = BeamCore.start(data.path, inbox.path, deviceName(), this, Grab.anyLinkAllowed(app))
+        // Test builds only: files/announce-to ("10.0.2.2:47831") lets the emulator's host hear this phone.
+        val peers = if (BuildConfig.DEBUG) runCatching { File(app.filesDir, "announce-to").readText().trim() }.getOrDefault("") else ""
+        val error = BeamCore.start(data.path, inbox.path, deviceName(), this, Grab.anyLinkAllowed(app), peers)
         if (error == null) {
             started = true
             refresh()

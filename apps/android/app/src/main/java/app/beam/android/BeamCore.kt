@@ -15,8 +15,9 @@ object BeamCore {
     /**
      * Start receiving and discovery. Safe to call again: later calls do nothing.
      * [grabAnyLink] is a test switch (see Grab.anyLinkAllowed); always false for people.
+     * [discoveryPeers] ("ip:port,…", test builds only) also announces straight to those addresses.
      */
-    external fun start(dataDir: String, inbox: String, deviceName: String, listener: BeamListener, grabAnyLink: Boolean): String?
+    external fun start(dataDir: String, inbox: String, deviceName: String, listener: BeamListener, grabAnyLink: Boolean, discoveryPeers: String): String?
 
     /** The current state as JSON (`{}` before [start]). */
     external fun state(): String

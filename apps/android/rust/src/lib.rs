@@ -124,8 +124,9 @@ fn guard<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 
 // --------------------------------------------------------------- functions
 
-/// `start(dataDir, inbox, deviceName, listener, grabAnyLink): String?`. Safe to call
-/// again; later calls do nothing. `grabAnyLink` is a test switch (debug builds only).
+/// `start(dataDir, inbox, deviceName, listener, grabAnyLink, discoveryPeers): String?`.
+/// Safe to call again; later calls do nothing. `grabAnyLink` and `discoveryPeers`
+/// ("ip:port,…") are test switches, set only by debug builds.
 #[no_mangle]
 pub extern "system" fn Java_app_beam_android_BeamCore_start<'l>(
     mut env: JNIEnv<'l>,
@@ -135,6 +136,7 @@ pub extern "system" fn Java_app_beam_android_BeamCore_start<'l>(
     device_name: JString<'l>,
     listener: JObject<'l>,
     grab_any_link: jboolean,
+    discovery_peers: JString<'l>,
 ) -> jstring {
     let r = (|| {
         if NODE.get().is_some() {
@@ -143,11 +145,14 @@ pub extern "system" fn Java_app_beam_android_BeamCore_start<'l>(
         let data_dir = string(&mut env, &data_dir).ok_or("no data folder")?;
         let inbox = string(&mut env, &inbox).ok_or("no inbox folder")?;
         let name = string(&mut env, &device_name).unwrap_or_else(|| "Android phone".into());
+        let peers = string(&mut env, &discovery_peers).unwrap_or_default();
         let vm = env.get_java_vm().map_err(|e| e.to_string())?;
         let listener = env.new_global_ref(listener).map_err(|e| e.to_string())?;
         guard(|| {
             let mut cfg = Config::new(PathBuf::from(data_dir), PathBuf::from(inbox), name, Platform::Android);
             cfg.grab_any_link = grab_any_link == JNI_TRUE;
+            // Test builds: also announce straight to these addresses (the emulator's host).
+            cfg.discovery_peers = peers.split(',').filter_map(|a| a.trim().parse().ok()).collect();
             let node = Node::start(cfg, std::sync::Arc::new(KotlinUi { vm, listener })).map_err(|e| format!("Beam couldn't start: {e}"))?;
             let _ = NODE.set(node);
             Ok(())
