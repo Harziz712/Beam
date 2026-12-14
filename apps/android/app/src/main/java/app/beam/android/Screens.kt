@@ -9,6 +9,14 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -105,15 +113,16 @@ fun BeamApp(activity: MainActivity) {
         val snackbar = remember { SnackbarHostState() }
         val scope = rememberCoroutineScope()
         val context = LocalContext.current
-        var pairingWanted by rememberSaveable { mutableStateOf(false) }
         var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
-        var tab by rememberSaveable { mutableStateOf("home") }
+        // hub | radar | transfer | remote | grab
+        var screen by rememberSaveable { mutableStateOf("hub") }
         val sharedLink by activity.sharedLink
-        LaunchedEffect(sharedLink) { if (sharedLink != null) tab = "grab" }
+        LaunchedEffect(sharedLink) { if (sharedLink != null) screen = "grab" }
+        BackHandler(enabled = screen != "hub") { screen = "hub" }
 
         LaunchedEffect(Unit) {
             Beam.messages.collect { f ->
-                if (f.ok && f.message.startsWith("Paired")) pairingWanted = false
+                if (f.ok && f.message.startsWith("Paired") && screen == "radar") screen = "hub"
                 snackbar.showSnackbar(f.message)
             }
         }
@@ -125,64 +134,75 @@ fun BeamApp(activity: MainActivity) {
         val device = state.paired.firstOrNull { it.id == selectedId }
             ?: state.paired.firstOrNull { it.nearby } ?: state.paired.firstOrNull()
 
-        Scaffold(
-            containerColor = Bg,
-            snackbarHost = { SnackbarHost(snackbar) },
-            bottomBar = { BottomTabs(tab) { tab = it } },
-        ) { pad ->
-            if (tab == "grab") {
-                Box(Modifier.fillMaxSize().padding(pad)) {
-                    GrabScreen(
-                        laptop = state.paired.firstOrNull { it.nearby } ?: state.paired.firstOrNull { it.address != null },
-                        incoming = sharedLink,
-                        onIncomingTaken = { activity.sharedLink.value = null },
-                        onBeam = { id, uri -> say(Beam.send(context, id, listOf(uri))) },
-                    )
-                }
-                return@Scaffold
-            }
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(pad),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                item { TopBar(state) }
-                state.listenError?.let { item { Notice(it, isError = true) } }
-                item { BatteryNotice() }
-
-                val showPairing = state.paired.isEmpty() || pairingWanted || state.pairingSecondsLeft > 0
-                if (device != null) {
-                    item {
-                        DeviceCard(
-                            device = device,
-                            others = state.paired.filter { it.id != device.id },
-                            onSwitch = { selectedId = it.id },
-                            onPairAnother = { pairingWanted = true },
-                            onForget = { say(BeamCore.forget(device.id)) },
+        Scaffold(containerColor = Bg, snackbarHost = { SnackbarHost(snackbar) }) { pad ->
+            Box(Modifier.fillMaxSize().padding(pad)) {
+                AnimatedContent(
+                    targetState = screen,
+                    transitionSpec = {
+                        val forward = targetState != "hub"
+                        (slideInHorizontally(tween(260)) { w -> if (forward) w / 5 else -w / 5 } + fadeIn(tween(220))) togetherWith
+                            (slideOutHorizontally(tween(220)) { w -> if (forward) -w / 6 else w / 6 } + fadeOut(tween(160)))
+                    },
+                    label = "screen",
+                ) { s ->
+                    when (s) {
+                        "radar" -> RadarScreen(state, onBack = { screen = "hub" }, say = ::say)
+                        "remote" -> RemoteScreen(state, activity, onBack = { screen = "hub" }, onRadar = { screen = "radar" })
+                        "grab" -> GrabScreen(
+                            laptop = state.paired.firstOrNull { it.nearby } ?: state.paired.firstOrNull { it.address != null },
+                            incoming = sharedLink,
+                            onIncomingTaken = { activity.sharedLink.value = null },
+                            onBeam = { id, uri -> say(Beam.send(context, id, listOf(uri))) },
+                            onBack = { screen = "hub" },
                         )
+                        "transfer" -> LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            item { ScreenTop("Transfer", onBack = { screen = "hub" }) }
+                            if (device != null) {
+                                item {
+                                    DeviceCard(
+                                        device = device,
+                                        others = state.paired.filter { it.id != device.id },
+                                        onSwitch = { selectedId = it.id },
+                                        onPairAnother = { screen = "radar" },
+                                        onForget = { say(BeamCore.forget(device.id)) },
+                                    )
+                                }
+                                item { SendCard(device) { uris -> say(Beam.send(context, device.id, uris)) } }
+                            } else {
+                                item {
+                                    Panel(highlight = true) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            Text("Pair with your PC", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Text1)
+                                            Text("Find it on the radar and tap it. Both screens will show the same four words.", color = Muted, fontSize = 13.sp)
+                                            Button(onClick = { screen = "radar" }) { Text("Open the radar") }
+                                        }
+                                    }
+                                }
+                            }
+                            transfer?.let { item { TransferCard(it) } }
+                            item { SectionTitle("Recent") }
+                            val files = state.received.filterNot { it.from.startsWith("Grab") }
+                            if (files.isEmpty()) {
+                                item { Text("Files from your PC are saved in Downloads › Beam.", color = Muted, fontSize = 13.sp) }
+                            } else {
+                                items(files, key = { it.path + it.at }) { r -> ReceivedRow(r) { say(open(context, r)) } }
+                            }
+                            item { Footer(state) }
+                        }
+                        else -> HubScreen(state, onOpen = { screen = it }, say = ::say) {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                TopBar(state) { screen = "radar" }
+                                state.listenError?.let { Notice(it, isError = true) }
+                                BatteryNotice()
+                                transfer?.let { TransferCard(it) }
+                            }
+                        }
                     }
-                    item { SendCard(device) { uris -> say(Beam.send(context, device.id, uris)) } }
                 }
-                transfer?.let { item { TransferCard(it) } }
-                if (showPairing) {
-                    item {
-                        PairingCard(
-                            state = state,
-                            canClose = state.paired.isNotEmpty(),
-                            onPair = { say(BeamCore.pairWith(it.id, null)) },
-                            onPairIp = { say(BeamCore.pairWith(null, it)) },
-                            onOpenWindow = { BeamCore.openPairing() },
-                            onClose = { pairingWanted = false; BeamCore.closePairing() },
-                        )
-                    }
-                }
-                item { SectionTitle("Recent") }
-                if (state.received.isEmpty()) {
-                    item { Text("Files from your PC are saved in Downloads › Beam.", color = Muted, fontSize = 13.sp) }
-                } else {
-                    items(state.received, key = { it.path + it.at }) { r -> ReceivedRow(r) { say(open(context, r)) } }
-                }
-                item { Footer(state) }
             }
         }
 
@@ -205,35 +225,19 @@ fun BeamApp(activity: MainActivity) {
 // ------------------------------------------------------------------ pieces
 
 @Composable
-private fun BottomTabs(tab: String, onPick: (String) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().background(Color(0xFF0E1014)).border(1.dp, Color(0xFF1C2027))
-            .navigationBarsPadding().height(64.dp),
-    ) {
-        listOf(Triple("home", "Home", R.drawable.ic_tab_home), Triple("grab", "Grab", R.drawable.ic_tab_grab)).forEach { (key, label, icon) ->
-            val on = tab == key
-            Column(
-                Modifier.weight(1f).fillMaxSize().clickable { onPick(key) }.semantics { contentDescription = label },
-                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
-            ) {
-                Image(
-                    painterResource(icon), contentDescription = null, modifier = Modifier.size(22.dp),
-                    colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(if (on) Amber else Color(0xFF8A929E)),
-                )
-                Text(label, fontSize = 11.5.sp, color = if (on) Amber else Color(0xFF8A929E), fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
-            }
-        }
-    }
-}
-
-@Composable
-private fun TopBar(state: BeamState) {
+private fun TopBar(state: BeamState, onRadar: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
         Image(painterResource(R.drawable.beam_logo), contentDescription = null, modifier = Modifier.size(28.dp))
         Spacer(Modifier.width(10.dp))
         Text("Beam", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = Text1)
         Spacer(Modifier.weight(1f))
-        if (state.me.isNotEmpty()) Text(state.me, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (state.me.isNotEmpty()) Text(state.me, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+        Box(
+            Modifier.padding(start = 6.dp).size(40.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = onRadar).semantics { contentDescription = "Find devices" },
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(painterResource(R.drawable.ic_radar), null, Modifier.size(22.dp), colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(Text1))
+        }
     }
 }
 
@@ -241,7 +245,7 @@ private fun TopBar(state: BeamState) {
 private fun SectionTitle(text: String) = Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Text1)
 
 @Composable
-private fun Panel(modifier: Modifier = Modifier, highlight: Boolean = false, content: @Composable () -> Unit) {
+internal fun Panel(modifier: Modifier = Modifier, highlight: Boolean = false, content: @Composable () -> Unit) {
     Box(
         modifier
             .fillMaxWidth()
@@ -389,60 +393,6 @@ private fun TransferCard(t: Transfer) {
 }
 
 @Composable
-private fun PairingCard(
-    state: BeamState,
-    canClose: Boolean,
-    onPair: (Device) -> Unit,
-    onPairIp: (String) -> Unit,
-    onOpenWindow: () -> Unit,
-    onClose: () -> Unit,
-) {
-    var ip by rememberSaveable { mutableStateOf("") }
-    Panel(highlight = true) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Pair with your PC", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Text1)
-            Text("1. On your PC, open Beam and click Pair a phone.\n2. Tap your PC below. Both screens will show the same four words.", color = Muted, fontSize = 13.sp)
-            if (state.nearby.isEmpty()) {
-                Text("Looking for PCs with Beam open on this network…", color = Muted, fontSize = 13.sp)
-            }
-            state.nearby.forEach { d ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Card).padding(12.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(d.name, fontWeight = FontWeight.SemiBold, color = Text1)
-                        Text(d.address ?: "", color = Muted, fontSize = 12.sp)
-                    }
-                    Button(onClick = { onPair(d) }) { Text("Pair") }
-                }
-            }
-            Text("Or type the IP shown in Beam on your PC", color = Muted, fontSize = 12.sp)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = ip, onValueChange = { ip = it.trim() }, singleLine = true, placeholder = { Text("192.168.43.10") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
-                    keyboardActions = KeyboardActions(onGo = { onPairIp(ip) }),
-                    modifier = Modifier.weight(1f),
-                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Amber, unfocusedBorderColor = Line2),
-                )
-                OutlinedButton(onClick = { onPairIp(ip) }, border = BorderStroke(1.dp, Line2)) { Text("Pair", color = Text1) }
-            }
-            if (state.pairingSecondsLeft > 0) {
-                val m = state.pairingSecondsLeft / 60
-                val s = (state.pairingSecondsLeft % 60).toString().padStart(2, '0')
-                Text("This phone can be found for $m:$s. On your PC, click Pair next to ${state.me}.", color = Amber, fontSize = 13.sp)
-            } else {
-                TextButton(onClick = onOpenWindow, contentPadding = PaddingValues(0.dp)) {
-                    Text("Can't see your PC? Let your PC find this phone instead", color = Amber, fontSize = 13.sp)
-                }
-            }
-            if (canClose) TextButton(onClick = onClose, contentPadding = PaddingValues(0.dp)) { Text("Cancel", color = Muted) }
-        }
-    }
-}
-
-@Composable
 private fun ReceivedRow(r: Received, onOpen: () -> Unit) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -498,6 +448,14 @@ private fun QuestionDialog(q: Question, answer: (Boolean) -> Unit) {
             },
             confirmButton = { Button(onClick = { answer(true) }) { Text("They match") } },
             dismissButton = { TextButton(onClick = { answer(false) }) { Text("Not a match", color = Muted) } },
+            containerColor = Card,
+        )
+        is Question.Remote -> AlertDialog(
+            onDismissRequest = { },
+            title = { Text("Let ${q.from} control this phone?") },
+            text = { Text("It wants to drive this device's mouse and keyboard.", color = Muted) },
+            confirmButton = { Button(onClick = { answer(true) }) { Text("Allow") } },
+            dismissButton = { TextButton(onClick = { answer(false) }) { Text("Not now", color = Muted) } },
             containerColor = Card,
         )
         is Question.Offer -> AlertDialog(
@@ -573,15 +531,5 @@ private fun open(context: Context, r: Received): String? {
         "No app on this phone can open ${r.name}. It's in Downloads › Beam."
     } catch (_: SecurityException) {
         "${r.name} was moved or deleted."
-    }
-}
-
-private fun ago(unixSecs: Long): String {
-    val s = System.currentTimeMillis() / 1000 - unixSecs
-    return when {
-        s < 60 -> "just now"
-        s < 3600 -> "${s / 60} min ago"
-        s < 86400 -> "${s / 3600} h ago"
-        else -> "${s / 86400} d ago"
     }
 }

@@ -30,6 +30,11 @@ data class Device(
 
 data class Received(val name: String, val path: String, val size: Long, val from: String, val at: Long)
 
+data class Clip(val text: String, val direction: String, val peer: String, val at: Long)
+
+/** This phone's remote-control link to a PC. */
+data class RemoteLink(val state: String = "idle", val peer: String = "", val message: String? = null)
+
 data class BeamState(
     val me: String = "",
     val short: String = "",
@@ -39,13 +44,19 @@ data class BeamState(
     val paired: List<Device> = emptyList(),
     val nearby: List<Device> = emptyList(),
     val received: List<Received> = emptyList(),
-)
+    val clipSync: Boolean = true,
+    val lastClip: Clip? = null,
+) {
+    /** The paired PC on the network right now. */
+    val connected: Device? get() = paired.firstOrNull { it.nearby }
+}
 
 data class OfferedFile(val name: String, val size: Long)
 
 sealed class Question(open val id: Long, open val from: String) {
     data class Pair(override val id: Long, override val from: String, val words: List<String>, val askedByThem: Boolean) : Question(id, from)
     data class Offer(override val id: Long, override val from: String, val files: List<OfferedFile>, val total: Long) : Question(id, from)
+    data class Remote(override val id: Long, override val from: String) : Question(id, from)
 }
 
 data class Transfer(val direction: String, val peer: String, val file: String, val done: Long, val total: Long) {
@@ -64,6 +75,9 @@ object Beam : BeamListener {
     val questions = MutableStateFlow<List<Question>>(emptyList())
     val transfer = MutableStateFlow<Transfer?>(null)
     val messages = MutableSharedFlow<Finished>(extraBufferCapacity = 16)
+    val remote = MutableStateFlow(RemoteLink())
+    /** The last text this app put on, or sent from, the clipboard; not sent again. */
+    @Volatile var lastClipText: String? = null
 
     private lateinit var app: Context
     @Volatile private var started = false
@@ -156,6 +170,14 @@ object Beam : BeamListener {
                     Notifications.progress(app, t)
                 }
                 "grab" -> Grab.onEngineEvent(JSONObject(json))
+                "remote" -> {
+                    val o = JSONObject(json)
+                    remote.value = RemoteLink(o.getString("state"), o.optString("peer"), if (o.isNull("message")) null else o.optString("message"))
+                }
+                "clip" -> {
+                    val o = JSONObject(json)
+                    if (o.optString("direction") == "out") lastClipText = o.optString("text")
+                }
                 "finished" -> {
                     val o = JSONObject(json)
                     val f = Finished(o.getBoolean("ok"), o.getString("message"))
@@ -219,6 +241,36 @@ object Beam : BeamListener {
         }
     }
 
+    /** Text copied on the PC. Writing the clipboard is allowed from the background. */
+    override fun onClipboard(text: String) {
+        lastClipText = text
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching {
+                val cm = app.getSystemService(android.content.ClipboardManager::class.java)
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("From your PC", text))
+            }
+        }
+    }
+
+    /**
+     * Send what's on the clipboard to the PC. Android only lets the app on screen read
+     * the clipboard, so this is called when Beam is in front (or from [ClipActivity]).
+     * Returns a sentence to show when [explicit], else null.
+     */
+    fun sendClipboard(context: Context, explicit: Boolean, given: String? = null): String? {
+        val text = given ?: runCatching {
+            val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+            cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+        }.getOrNull()
+        if (text.isNullOrBlank()) return if (explicit) "Your clipboard is empty." else null
+        if (!explicit && (text == lastClipText || !state.value.clipSync)) return null
+        lastClipText = text
+        val n = BeamCore.shareClipboard(text, explicit)
+        if (!explicit) return null
+        val pc = state.value.connected?.name ?: "your PC"
+        return if (n > 0) "Copied to $pc. Paste with Ctrl+V." else "No PC connected. Open Beam on your PC, on the same Wi-Fi."
+    }
+
     fun mimeOf(name: String): String =
         MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
 
@@ -237,6 +289,8 @@ object Beam : BeamListener {
             received = o.optJSONArray("received").objects().map {
                 Received(it.getString("name"), it.getString("path"), it.optLong("size"), it.optString("from"), it.optLong("at"))
             },
+            clipSync = o.optBoolean("clip_sync", true),
+            lastClip = o.optJSONObject("last_clip")?.let { Clip(it.optString("text"), it.optString("direction"), it.optString("peer"), it.optLong("at")) },
         )
     }
 
@@ -252,6 +306,7 @@ object Beam : BeamListener {
 
     private fun parseQuestion(o: JSONObject): Question = when (o.getString("kind")) {
         "pair" -> Question.Pair(o.getLong("id"), o.getString("from"), o.getJSONArray("words").strings(), o.optBoolean("asked_by_them"))
+        "remote" -> Question.Remote(o.getLong("id"), o.getString("from"))
         else -> Question.Offer(
             o.getLong("id"),
             o.getString("from"),

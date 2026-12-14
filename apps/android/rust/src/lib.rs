@@ -6,7 +6,11 @@
 //! questions, progress) crosses as JSON, exactly the events the Windows app gets.
 //!
 //! Calls back into Kotlin go through the `BeamListener` passed to `start`:
-//! `onEvent(name, json)`, `onAttention()`, and `onFileReceived(path, grabbed): String`.
+//! `onEvent(name, json)`, `onAttention()`, `onFileReceived(path, grabbed): String`,
+//! and `onClipboard(text)` (a paired PC shared its clipboard).
+//!
+//! Remote control of the PC goes through `remoteConnect` / `remoteInput` /
+//! `remoteDisconnect`; its progress arrives as `remote` events.
 //!
 //! Grab on the phone itself runs in Kotlin (yt-dlp embedded by youtubedl-android).
 //! What comes through here is the link check shared with the PC, and asking the
@@ -22,7 +26,7 @@
 use beam_core::discovery::Platform;
 use beam_node::{Config, Node, Ui};
 use jni::objects::{GlobalRef, JIntArray, JObject, JObjectArray, JString, JValue};
-use jni::sys::{jboolean, jlong, jstring, JNI_TRUE};
+use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use serde_json::Value;
 use beam_core::transfer::Source;
@@ -80,6 +84,15 @@ impl Ui for KotlinUi {
             Ok(s)
         })
         .unwrap_or(fallback)
+    }
+
+    fn clipboard(&self, text: &str) {
+        self.with_env(|env| {
+            let t = env.new_string(text)?;
+            env.call_method(&self.listener, "onClipboard", "(Ljava/lang/String;)V", &[JValue::Object(&t)])?;
+            env.delete_local_ref(t)?;
+            Ok(())
+        });
     }
 }
 
@@ -253,4 +266,96 @@ pub extern "system" fn Java_app_beam_android_BeamCore_grabOn<'l>(
     let quality = beam_node::grab::Quality::parse(&string(&mut env, &quality).unwrap_or_default());
     let r = guard(|| node()?.grab_on(&id, &link, quality).map(|_| ()));
     result(&mut env, r)
+}
+
+// ------------------------------------------------------------ settings, clipboard
+
+/// `setSetting(name, on): String?`: "clip_sync" or "remote_allowed".
+#[no_mangle]
+pub extern "system" fn Java_app_beam_android_BeamCore_setSetting<'l>(mut env: JNIEnv<'l>, _this: JObject<'l>, name: JString<'l>, on: jboolean) -> jstring {
+    let name = string(&mut env, &name).unwrap_or_default();
+    let r = guard(|| node()?.set_setting(&name, on == JNI_TRUE));
+    result(&mut env, r)
+}
+
+/// `shareClipboard(text, explicit): Int`: how many paired devices it was sent to.
+#[no_mangle]
+pub extern "system" fn Java_app_beam_android_BeamCore_shareClipboard<'l>(mut env: JNIEnv<'l>, _this: JObject<'l>, text: JString<'l>, explicit: jboolean) -> jint {
+    let text = string(&mut env, &text).unwrap_or_default();
+    guard(|| Ok(node()?.share_clipboard(&text, explicit == JNI_TRUE) as jint)).unwrap_or(0)
+}
+
+// ------------------------------------------------------------------ remote
+
+/// `remoteConnect(id): String?`. Progress comes as `remote` events.
+#[no_mangle]
+pub extern "system" fn Java_app_beam_android_BeamCore_remoteConnect<'l>(mut env: JNIEnv<'l>, _this: JObject<'l>, id: JString<'l>) -> jstring {
+    let id = string(&mut env, &id).unwrap_or_default();
+    let r = guard(|| node()?.remote_connect(&id));
+    result(&mut env, r)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_beam_android_BeamCore_remoteDisconnect<'l>(_env: JNIEnv<'l>, _this: JObject<'l>) {
+    let _ = guard(|| node().map(|n| n.remote_disconnect()));
+}
+
+/// `remoteInput(kind, a, b, text): Boolean`, false if there is no open link.
+///
+/// | kind | action  | a                         | b                          | text |
+/// | ---- | ------- | ------------------------- | -------------------------- | ---- |
+/// | 1    | move    | dx                        | dy                         |      |
+/// | 2    | button  | 0 left, 1 right, 2 middle | 0 click, 1 down, 2 up, 3 double |  |
+/// | 3    | scroll  | dx notches                | dy notches (+ = down)      |      |
+/// | 4    | type    |                           |                            | text |
+/// | 5    | key     | key name, see below       | modifier bits (1 Ctrl, 2 Alt, 4 Shift, 8 Win) | key name, then the character for "char" |
+/// | 6    | power   | 1 lock, 2 sleep, 3 shut down |                         |      |
+///
+/// For keys, `text` is "enter", "volume_up", … or "char:c" for a letter with modifiers.
+#[no_mangle]
+pub extern "system" fn Java_app_beam_android_BeamCore_remoteInput<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    kind: jint,
+    a: jint,
+    b: jint,
+    text: JString<'l>,
+) -> jboolean {
+    use beam_core::remote::{Button, InputEvent, Key, Power, Press};
+    let text = string(&mut env, &text).unwrap_or_default();
+    let clamp = |v: jint| v.clamp(i16::MIN as jint, i16::MAX as jint) as i16;
+    let ev = match kind {
+        1 => Some(InputEvent::Move { dx: clamp(a), dy: clamp(b) }),
+        2 => Some(InputEvent::Button {
+            button: match a {
+                1 => Button::Right,
+                2 => Button::Middle,
+                _ => Button::Left,
+            },
+            press: match b {
+                1 => Press::Down,
+                2 => Press::Up,
+                3 => Press::Double,
+                _ => Press::Click,
+            },
+        }),
+        3 => Some(InputEvent::Scroll { dx: clamp(a), dy: clamp(b) }),
+        4 if !text.is_empty() => Some(InputEvent::Text { text }),
+        5 => {
+            let (name, ch) = match text.split_once(':') {
+                Some((n, c)) => (n.to_string(), c.chars().next().unwrap_or('\0')),
+                None => (text.clone(), '\0'),
+            };
+            Key::from_name(&name).map(|key| InputEvent::Key { key, mods: (b & 0xff) as u8, ch })
+        }
+        6 => match a {
+            1 => Some(InputEvent::Power(Power::Lock)),
+            2 => Some(InputEvent::Power(Power::Sleep)),
+            3 => Some(InputEvent::Power(Power::ShutDown)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let sent = ev.and_then(|ev| guard(|| Ok(node()?.remote_input(ev))).ok()).unwrap_or(false);
+    if sent { JNI_TRUE } else { JNI_FALSE }
 }

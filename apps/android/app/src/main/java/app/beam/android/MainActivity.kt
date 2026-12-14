@@ -19,6 +19,8 @@ class MainActivity : ComponentActivity() {
     val sharedUris = mutableStateOf<List<Uri>>(emptyList())
     /** A video link shared into Beam (Instagram → Share → Beam): opens Grab. */
     val sharedLink = mutableStateOf<String?>(null)
+    /** The remote screen's volume-key handler while it's open: true if it used the key. */
+    var volumeKeys: ((up: Boolean) -> Boolean)? = null
 
     private val askPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         // Beam works without them; notifications and (on Android 8–9) saving to Downloads just stay off.
@@ -62,11 +64,31 @@ class MainActivity : ComponentActivity() {
         Beam.start(this)
     }
 
+    /** Coming back to Beam is when Android lets it read the clipboard: send anything new to the PC. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) Beam.sendClipboard(this, explicit = false)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+        val handler = volumeKeys
+        if (handler != null && (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP || keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            if (handler(keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP)) return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     private fun takeShare(intent: Intent?) {
         intent ?: return
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
         if (intent.action == Intent.ACTION_SEND && text != null && !intent.hasExtra(Intent.EXTRA_STREAM)) {
-            sharedLink.value = text
+            if (BeamCore.grabLink(text) != null || Grab.anyLinkAllowed(this) && (text.startsWith("http://") || text.startsWith("https://"))) {
+                sharedLink.value = text
+            } else {
+                // Any other text shared to Beam goes to the PC's clipboard.
+                val msg = Beam.sendClipboard(this, explicit = true, given = text)
+                if (msg != null) android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show()
+            }
             return
         }
         val uris: List<Uri> = when (intent.action) {

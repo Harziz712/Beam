@@ -101,8 +101,24 @@ import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
-private val Spectrum = listOf(Color(0xFFFFB020), Color(0xFFFF6B4A), Color(0xFF8B5CF6), Color(0xFF22D3EE), Color(0xFFFFB020))
-private val Dots = listOf(Color(0xFFFFB020), Color(0xFFFF6B4A), Color(0xFF8B5CF6), Color(0xFF22D3EE))
+private val Dots = listOf(Color(0xFFFFB020), Color(0xFFFFC857), Color(0xFFFFE3A3), Color(0xFFE08A00))
+private val Glint = Color(0xFFFFE3A3)
+
+/**
+ * The capsule's light: one amber comet orbiting the edge with a fading tail. While
+ * Beam is working, a second comet joins (drawn by [busy]) and both speed up.
+ */
+private fun comet(busy: Boolean): Brush {
+    val t = Color.Transparent
+    return if (!busy) {
+        Brush.sweepGradient(0f to t, .62f to t, .70f to Amber.copy(alpha = .08f), .88f to Amber.copy(alpha = .55f), .96f to Glint, .97f to Amber, .975f to t, 1f to t)
+    } else {
+        Brush.sweepGradient(
+            0f to t, .30f to t, .44f to Amber.copy(alpha = .5f), .48f to Glint, .485f to t,
+            .80f to t, .94f to Amber.copy(alpha = .5f), .98f to Glint, .985f to t, 1f to t,
+        )
+    }
+}
 private val InputBg = Color(0xFF101318)
 private val CardGradient = Brush.linearGradient(listOf(Color(0xFF2B3A5C), Color(0xFF6B3B5A), Color(0xFFC2643B)), Offset(0f, 0f), Offset(300f, 500f))
 private val Stash = CubicBezierEasing(.6f, 0f, .4f, 1f)
@@ -112,7 +128,7 @@ private val Stash = CubicBezierEasing(.6f, 0f, .4f, 1f)
  * [incoming] is a link shared into Beam from another app.
  */
 @Composable
-fun GrabScreen(laptop: Device?, incoming: String?, onIncomingTaken: () -> Unit, onBeam: (String, Uri) -> Unit) {
+fun GrabScreen(laptop: Device?, incoming: String?, onIncomingTaken: () -> Unit, onBeam: (String, Uri) -> Unit, onBack: () -> Unit) {
     val context = LocalContext.current
     val g by Grab.ui.collectAsState()
     val recent by Grab.recent.collectAsState()
@@ -137,13 +153,7 @@ fun GrabScreen(laptop: Device?, incoming: String?, onIncomingTaken: () -> Unit, 
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
-            Image(painterResource(R.drawable.beam_logo), contentDescription = null, modifier = Modifier.size(28.dp))
-            Spacer(Modifier.width(10.dp))
-            Text("Grab", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = Text1)
-            Spacer(Modifier.weight(1f))
-            WhereSwitch(g.where, laptop != null) { Grab.setWhere(it) }
-        }
+        ScreenTop("Grab", onBack) { WhereSwitch(g.where, laptop != null) { Grab.setWhere(it) } }
 
         Capsule(g, onPaste = {
             val clip = readClipboardLink(context)?.first ?: readClipboardText(context)
@@ -211,19 +221,21 @@ private fun Capsule(g: GrabUi, onPaste: () -> Unit, onSubmit: (String) -> Unit) 
 
     key(mode) {
         val inf = rememberInfiniteTransition(label = "capsule")
-        val angle by inf.animateFloat(0f, 360f, infiniteRepeatable(tween(if (mode == "busy") 700 else 3200, easing = LinearEasing)), label = "angle")
-        val breathe by inf.animateFloat(.35f, .8f, infiniteRepeatable(tween(1200), RepeatMode.Reverse), label = "breathe")
+        val angle by inf.animateFloat(0f, 360f, infiniteRepeatable(tween(if (mode == "busy") 1100 else 4200, easing = LinearEasing)), label = "angle")
+        val breathe by inf.animateFloat(.4f, .65f, infiniteRepeatable(tween(1600), RepeatMode.Reverse), label = "breathe")
+        val light = comet(mode == "busy")
         Box(Modifier.fillMaxWidth().height(72.dp).graphicsLayer { translationX = with(density) { shake.value.dp.toPx() } }) {
             if (mode != "calm") {
                 Box(
                     Modifier.fillMaxSize().graphicsLayer { alpha = breathe }.blur(16.dp, BlurredEdgeTreatment.Unbounded)
-                        .clip(RoundedCornerShape(26.dp)).drawBehind { rotate(angle) { drawCircle(Brush.sweepGradient(Spectrum), radius = size.maxDimension) } },
+                        .clip(RoundedCornerShape(26.dp)).drawBehind { rotate(angle) { drawCircle(light, radius = size.maxDimension) } },
                 )
             }
             Box(
                 Modifier.fillMaxSize().padding(6.dp).clip(RoundedCornerShape(20.dp))
                     .drawBehind {
-                        if (mode == "calm") drawRect(Line2) else rotate(angle) { drawCircle(Brush.sweepGradient(Spectrum), radius = size.maxDimension) }
+                        drawRect(if (mode == "calm") Line2 else Color(0xFF2A2F38))
+                        if (mode != "calm") rotate(angle) { drawCircle(light, radius = size.maxDimension) }
                     }
                     .padding(if (mode == "calm") 1.dp else 2.dp).clip(RoundedCornerShape(18.dp)).background(InputBg),
             ) {
@@ -479,7 +491,7 @@ private fun Particles(gathering: Boolean, key: String) {
         if (gathering) {
             val y = size.height * scan
             drawRect(
-                Brush.horizontalGradient(listOf(Color(0x00FFB020), Color(0xFFFFB020), Color(0xFFFF6B4A), Color(0x008B5CF6))),
+                Brush.horizontalGradient(listOf(Color(0x00FFB020), Color(0xFFFFB020), Glint, Color(0x00FFB020))),
                 topLeft = Offset(6.dp.toPx(), y), size = Size(size.width - 12.dp.toPx(), 3.dp.toPx()),
                 alpha = if (scan < .15f) scan / .15f else if (scan > .85f) (1f - scan) / .15f else 1f,
             )
@@ -500,7 +512,7 @@ private fun ChargeRing(fraction: Float) {
         measure.setPath(path, false)
         val seg = Path()
         measure.getSegment(0f, measure.length * shown.value, seg, true)
-        drawPath(seg, Brush.linearGradient(listOf(Color(0xFFFFB020), Color(0xFFFF6B4A), Color(0xFF8B5CF6)), Offset.Zero, Offset(size.width, size.height)), style = Stroke(w, cap = StrokeCap.Round))
+        drawPath(seg, Brush.linearGradient(listOf(Color(0xFFE08A00), Color(0xFFFFB020), Glint), Offset.Zero, Offset(size.width, size.height)), style = Stroke(w, cap = StrokeCap.Round))
     }
 }
 
@@ -513,7 +525,7 @@ private fun Trail() {
             transformOrigin = androidx.compose.ui.graphics.TransformOrigin(.5f, 0f)
             scaleY = t.value
             alpha = if (t.value < .3f) t.value / .3f else 1f - (t.value - .3f) / .7f
-        }.clip(RoundedCornerShape(2.dp)).background(Brush.verticalGradient(listOf(Color(0x00FFB020), Color(0xFFFFB020), Color(0xFFFF6B4A)))),
+        }.clip(RoundedCornerShape(2.dp)).background(Brush.verticalGradient(listOf(Color(0x00FFB020), Color(0xFFFFB020), Glint))),
     )
 }
 
