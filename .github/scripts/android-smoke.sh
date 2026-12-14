@@ -292,8 +292,8 @@ grep -q 'Clipboard from .*Beam clip test 42' /tmp/pc.log || { cat /tmp/pc.log; f
 # PC → phone.
 $BEAM --home /tmp/pc clip 127.0.0.1:47820 "From the PC 7" || fail "beam clip failed"
 sleep 3
+wait_for "From the PC 7" 12 || { screen "hub with clipboard"; fail "PC → phone clipboard not shown"; }
 screen "hub with clipboard"
-grep -q "From the PC 7" /tmp/ui.xml || fail "PC → phone clipboard not shown"
 shot 08-clipboard
 echo "CLIPBOARD OK: both ways"
 
