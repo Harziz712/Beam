@@ -431,4 +431,5 @@ listen("drag", (e) => $("drop").classList.toggle("over", !!e.payload && reachabl
 listen("dropped", (e) => sendPaths(e.payload));
 
 call("get_state").then((s) => { state = s; go("hub"); });
+call("build").then((b) => { $("build").textContent = b; });
 setInterval(render, 30000); // keep "x min ago" fresh
