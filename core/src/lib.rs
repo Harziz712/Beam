@@ -6,7 +6,8 @@
 //! - [`discovery`]: finding devices on the same Wi-Fi or hotspot
 //! - [`pairing`]: the four confirmation words shown during pairing
 //! - [`secure`]: device keys, the trust store, and TLS 1.3 pinned to paired keys
-//! - [`session`]: pair, send and serve over TLS; this is what the apps call
+//! - [`remote`]: remote-control input events (touchpad, keys, media, power)
+//! - [`session`]: pair, send, control and serve over TLS; this is what the apps call
 //!
 //! Every connection is TLS 1.3 with a certificate on both sides, and is refused
 //! during the handshake unless the other device's key was paired with this one.
@@ -14,6 +15,7 @@
 pub mod discovery;
 pub mod frame;
 pub mod pairing;
+pub mod remote;
 pub mod secure;
 pub mod session;
 pub mod sha256;

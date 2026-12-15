@@ -15,8 +15,9 @@ object BeamCore {
     /**
      * Start receiving and discovery. Safe to call again: later calls do nothing.
      * [grabAnyLink] is a test switch (see Grab.anyLinkAllowed); always false for people.
+     * [discoveryPeers] ("ip:port,…", test builds only) also announces straight to those addresses.
      */
-    external fun start(dataDir: String, inbox: String, deviceName: String, listener: BeamListener, grabAnyLink: Boolean): String?
+    external fun start(dataDir: String, inbox: String, deviceName: String, listener: BeamListener, grabAnyLink: Boolean, discoveryPeers: String): String?
 
     /** The current state as JSON (`{}` before [start]). */
     external fun state(): String
@@ -49,6 +50,36 @@ object BeamCore {
 
     /** Ask a paired device to grab [link] ("hd", "sd" or "audio") and Beam it here. Null, or why not. */
     external fun grabOn(id: String, link: String, quality: String): String?
+
+    /** "clip_sync" or "remote_allowed". */
+    external fun setSetting(name: String, on: Boolean): String?
+
+    /** Send [text] to every paired device on the network. [explicit]: the user asked, so skip the "unchanged" check. Returns how many. */
+    external fun shareClipboard(text: String, explicit: Boolean): Int
+
+    /** Start controlling a paired PC; `remote` events report connecting/ready/denied/closed. */
+    external fun remoteConnect(id: String): String?
+
+    external fun remoteDisconnect()
+
+    /** One remote action; see `remoteInput` in apps/android/rust/src/lib.rs for [kind]. False if not connected. */
+    external fun remoteInput(kind: Int, a: Int, b: Int, text: String?): Boolean
+}
+
+/** Shorthands for [BeamCore.remoteInput]. */
+object Remote {
+    fun move(dx: Int, dy: Int) = BeamCore.remoteInput(1, dx, dy, null)
+    fun click(button: Int = 0) = BeamCore.remoteInput(2, button, 0, null)
+    fun press(button: Int, down: Boolean) = BeamCore.remoteInput(2, button, if (down) 1 else 2, null)
+    fun scroll(dx: Int, dy: Int) = BeamCore.remoteInput(3, dx, dy, null)
+    fun type(text: String) = BeamCore.remoteInput(4, 0, 0, text)
+    fun key(name: String, mods: Int = 0) = BeamCore.remoteInput(5, 0, mods, name)
+    fun combo(mods: Int, ch: Char) = BeamCore.remoteInput(5, 0, mods, "char:$ch")
+    fun power(action: Int) = BeamCore.remoteInput(6, action, 0, null)
+    const val CTRL = 1
+    const val ALT = 2
+    const val SHIFT = 4
+    const val WIN = 8
 }
 
 /** What the Rust engine calls back into. Called on engine threads, never the main thread. */
@@ -64,4 +95,7 @@ interface BeamListener {
      * will find it and return its new location.
      */
     fun onFileReceived(path: String, grabbed: Boolean): String
+
+    /** A paired PC shared its clipboard: put [text] on this phone's clipboard. */
+    fun onClipboard(text: String)
 }

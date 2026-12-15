@@ -1,0 +1,12 @@
+[package]
+name = "beam-remote"
+description = "The PC side of Beam's remote control and clipboard sync: moves the mouse, types, presses keys, and watches the clipboard."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+beam-core = { path = "../core" }
+beam-node = { path = "../node" }
+enigo = "0.6"
+arboard = { version = "3", default-features = false }

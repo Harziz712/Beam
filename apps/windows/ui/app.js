@@ -9,7 +9,6 @@ const $ = (id) => document.getElementById(id);
 let state = null;
 let question = null;        // the question on screen, if any
 let queue = [];             // questions waiting behind it
-let pairingWanted = false;  // user opened the pairing panel
 let toastTimer = 0;
 let lastTransfer = 0;
 
@@ -78,63 +77,172 @@ async function call(cmd, args) {
 // ---------------------------------------------------------- rendering
 
 function reachable() {
-  return state ? state.paired.filter((d) => d.address) : [];
+  return state ? state.paired.filter((d) => d.nearby || d.address) : [];
+}
+
+/** The paired phone that's on the network now, if any. */
+function connected() {
+  return state ? state.paired.find((d) => d.nearby) : null;
+}
+
+// ---------------------------------------------------------------- views
+
+const TITLES = { hub: "Beam", radar: "Devices", transfer: "Transfer", remote: "Remote", grab: "Grab" };
+let view = "hub";
+
+function go(name) {
+  view = name;
+  for (const v of Object.keys(TITLES)) $("view-" + v).hidden = v !== name;
+  $("back").hidden = name === "hub";
+  $("logo").hidden = name !== "hub";
+  $("title").textContent = TITLES[name];
+  $("open-radar").hidden = name === "radar";
+  document.body.dataset.view = name;
+  if (name === "grab" && typeof onGrabShown === "function") onGrabShown();
+  render();
 }
 
 function render() {
   if (!state) return;
   $("me").textContent = `${state.me} · ${state.short}`;
-  $("pairing-me").textContent = state.me;
-  $("pairing-ip").textContent = state.addresses && state.addresses.length
-    ? `If the phone can't see this PC, type ${state.addresses.join(" or ")} on the phone.`
-    : "";
   $("inbox").textContent = state.inbox;
-  $("listening").textContent = state.listen_error ? "Not receiving" : `Receiving on port ${state.port}`;
+  $("listening").textContent = state.listen_error ? "Not receiving" : (connected() ? `Connected to ${connected().name}` : "Waiting for your phone");
   $("alert").hidden = !state.listen_error;
   $("alert").textContent = state.listen_error || "";
+  renderHub();
+  renderRadar();
+  renderRemote();
+  renderTransfer();
+}
 
-  // Paired devices
-  const devices = $("devices");
-  devices.replaceChildren(
+function renderHub() {
+  const c = connected();
+  const link = $("hub-link");
+  link.classList.toggle("on", !!c);
+  if (c) {
+    $("hub-link-title").textContent = `Connected to ${c.name}`;
+    $("hub-link-sub").textContent = "Encrypted, straight over your Wi-Fi";
+  } else if (state.paired.length) {
+    $("hub-link-title").textContent = `${state.paired[0].name} isn't around`;
+    $("hub-link-sub").textContent = "Open Beam on it, on the same Wi-Fi or hotspot";
+  } else {
+    $("hub-link-title").textContent = "Pair your phone";
+    $("hub-link-sub").textContent = state.nearby.length ? `${state.nearby[0].name} is nearby. Tap to pair` : "Tap to find it on the radar";
+  }
+  const n = state.received.filter((r) => !r.from.startsWith("Grab")).length;
+  $("tile-transfer-sub").textContent = n ? `${n} file${n === 1 ? "" : "s"} received` : "Files both ways, no data used";
+  $("tile-remote-sub").textContent = state.controlled_by ? `${state.controlled_by} is in control` : (state.remote_allowed ? "Your phone drives this PC" : "Off");
+  $("tile-remote").classList.toggle("live", !!state.controlled_by);
+
+  $("clip-sync").checked = state.clip_sync;
+  const clip = state.last_clip;
+  $("clip-card").classList.toggle("has", !!clip);
+  $("clip-card").classList.toggle("off", !state.clip_sync);
+  if (clip) {
+    $("clip-text").textContent = clip.text;
+    $("clip-sub").textContent = `${clip.direction === "in" ? "From" : "Sent to"} ${clip.peer} · ${ago(clip.at)}${clip.direction === "in" ? " · ready to paste" : ""}`;
+    $("clip-dir").dataset.dir = clip.direction;
+  } else {
+    $("clip-text").textContent = state.clip_sync ? "Copy something on either device and it's ready to paste on the other." : "Clipboard sharing is off.";
+    $("clip-sub").textContent = "";
+  }
+}
+
+/** A stable angle for each device, so blips don't jump around. */
+function angleOf(id) {
+  let h = 0;
+  for (let i = 0; i < 8; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+  return (h % 360) * Math.PI / 180;
+}
+
+const blips = new Map();
+function renderRadar() {
+  const box = $("radar-blips");
+  const everyone = [...state.nearby.map((d) => ({ ...d, paired: false })), ...state.paired.filter((d) => d.nearby)];
+  const seen = new Set();
+  for (const d of everyone) {
+    seen.add(d.id);
+    let b = blips.get(d.id);
+    if (!b) {
+      b = el("button", { class: "blip", type: "button" },
+        el("span", { class: "blip-dot" }, icon(d.platform)),
+        el("span", { class: "blip-name" }));
+      b.addEventListener("click", () => tapBlip(b.device));
+      box.append(b);
+      blips.set(d.id, b);
+    }
+    b.device = d;
+    const a = angleOf(d.id), r = d.paired ? 30 : 41; // % of the radar's size
+    b.style.left = `${50 + r * Math.cos(a)}%`;
+    b.style.top = `${50 + r * Math.sin(a)}%`;
+    b.classList.toggle("paired", d.paired);
+    b.querySelector(".blip-name").textContent = d.name;
+    b.setAttribute("aria-label", d.paired ? `${d.name}, paired` : `Pair with ${d.name}`);
+  }
+  for (const [id, b] of blips) if (!seen.has(id)) { b.remove(); blips.delete(id); }
+  $("radar-hint").textContent = state.nearby.length
+    ? "Tap a device to pair. Both screens will show the same four words."
+    : everyone.length
+      ? "Your paired phone is here. Other phones with Beam open will appear too."
+      : "Open Beam on your phone, on the same Wi-Fi as this PC (or connect this PC to your phone's hotspot). It appears here. Tap it to pair.";
+
+  $("devices").replaceChildren(
     ...state.paired.map((d) =>
       el("div", { class: "item", title: `Key ID ${d.short}` },
         icon(d.platform),
         el("div", { class: "text" },
           el("div", { class: "name" }, d.name),
-          el("div", { class: "sub" },
-            el("i", { class: "dot" + (d.address ? " ok" : ""), "aria-hidden": "true" }),
-            d.address ? "On this network" : "Not on this network")),
-        el("button", { class: "secondary", type: "button", disabled: !d.address, onclick: () => call("send_files", { id: d.id, paths: [] }) }, "Send files"),
-        el("button", { class: "link quiet", type: "button", "aria-label": `Forget ${d.name}`, onclick: () => confirmForget(d) }, "Forget"))
-    )
+          el("div", { class: "sub" }, el("i", { class: "dot" + (d.nearby ? " ok" : ""), "aria-hidden": "true" }), d.nearby ? "Connected" : "Not around")),
+        el("button", { class: "link quiet", type: "button", "aria-label": `Forget ${d.name}`, onclick: () => confirmForget(d) }, "Forget")))
   );
-  $("no-devices").hidden = state.paired.length > 0 || pairingOpen();
-  $("pair-new").hidden = state.paired.length === 0 || pairingOpen();
+  $("no-devices").hidden = state.paired.length > 0;
+}
 
-  // Pairing panel
-  const open = pairingOpen();
-  $("pairing").hidden = !open;
-  if (open) {
-    const left = state.pairing_seconds_left;
-    $("pairing-left").textContent = left > 0 ? `Open for ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : "";
-    $("nearby").replaceChildren(
-      ...(state.nearby.length
-        ? state.nearby.map((d) =>
-            el("div", { class: "item" },
-              icon(d.platform),
-              el("div", { class: "text" }, el("div", { class: "name" }, d.name), el("div", { class: "sub" }, d.address)),
-              el("button", { class: "primary", type: "button", onclick: () => call("pair_with", { id: d.id, address: null }) }, "Pair")))
-        : [el("div", { class: "muted small" }, "Looking for phones with Beam open on this network…")])
-    );
+let pairingWith = null;
+function tapBlip(d) {
+  if (!d) return;
+  if (d.paired) {
+    sheet({
+      title: d.name,
+      sub: "Paired and connected.",
+      actions: [
+        el("button", { class: "secondary", type: "button", onclick: () => { closeSheet(); confirmForget(d); } }, "Forget"),
+        el("button", { class: "primary", type: "button", onclick: () => { closeSheet(); go("transfer"); } }, "Send files"),
+      ],
+    });
+    return;
   }
+  pairingWith = d.id;
+  blips.get(d.id)?.classList.add("calling");
+  call("pair_with", { id: d.id, address: null }).catch(() => {});
+}
 
-  // Drop zone
+function renderRemote() {
+  $("remote-allowed").checked = state.remote_allowed;
+  const live = !!state.controlled_by;
+  $("remote-hero").dataset.live = live ? "yes" : (state.remote_allowed ? "no" : "off");
+  if (live) {
+    $("remote-title").textContent = `${state.controlled_by} is controlling this PC`;
+    $("remote-sub").textContent = "Mouse, keyboard and media keys are coming from the phone.";
+  } else if (!state.remote_allowed) {
+    $("remote-title").textContent = "Remote control is off";
+    $("remote-sub").textContent = "Turn it on below to let your phone drive this PC.";
+  } else if (!state.can_be_controlled) {
+    $("remote-title").textContent = "Remote control isn't available";
+    $("remote-sub").textContent = "This copy of Beam can't move the mouse.";
+  } else {
+    $("remote-title").textContent = connected() ? `Ready for ${connected().name}` : "Ready for your phone";
+    $("remote-sub").textContent = "On your phone, open Beam and tap Remote.";
+  }
+}
+
+function renderTransfer() {
   const targets = reachable();
   const drop = $("drop");
   drop.disabled = targets.length === 0;
   if (state.paired.length === 0) {
     $("drop-title").textContent = "Pair a phone to send files";
-    $("drop-sub").textContent = "Then files you drop here go straight to it";
+    $("drop-sub").textContent = "Find it on the radar (top right)";
   } else if (targets.length === 0) {
     $("drop-title").textContent = "Your phone isn't on this network";
     $("drop-sub").textContent = "Open Beam on it, on the same Wi-Fi or hotspot";
@@ -142,10 +250,9 @@ function render() {
     $("drop-title").textContent = targets.length === 1 ? `Drop files here to send to ${targets[0].name}` : "Drop files here to send";
     $("drop-sub").textContent = "or click to browse";
   }
-
-  // Received
+  const files = state.received.filter((r) => !r.from.startsWith("Grab"));
   $("received").replaceChildren(
-    ...state.received.map((r) =>
+    ...files.map((r) =>
       el("div", { class: "item" },
         el("span", { class: "icon file", "aria-hidden": "true" }, ext(r.name)),
         el("div", { class: "text" },
@@ -153,11 +260,7 @@ function render() {
           el("div", { class: "sub" }, `${size(r.size)} · from ${r.from} · ${ago(r.at)}`)),
         el("button", { class: "link", type: "button", onclick: () => call("show_file", { path: r.path }) }, "Show")))
   );
-  $("no-received").hidden = state.received.length > 0;
-}
-
-function pairingOpen() {
-  return pairingWanted || (state && state.pairing_seconds_left > 0);
+  $("no-received").hidden = files.length > 0;
 }
 
 // ---------------------------------------------------------- questions
@@ -169,6 +272,7 @@ function sheet({ title, sub, body, actions }) {
   $("sheet-body").replaceChildren(...(body || []));
   $("sheet-actions").replaceChildren(...actions);
   $("scrim").hidden = false;
+  $("toast").hidden = true; // never cover the sheet's buttons
   const focus = actions[actions.length - 1];
   setTimeout(() => focus && focus.focus(), 30);
 }
@@ -191,6 +295,15 @@ function showQuestion(q) {
       actions: [
         el("button", { class: "secondary", type: "button", onclick: () => reply(false) }, "Not a match"),
         el("button", { class: "primary", type: "button", onclick: () => reply(true) }, "They match"),
+      ],
+    });
+  } else if (q.kind === "remote") {
+    sheet({
+      title: `Let ${q.from} control this PC?`,
+      sub: "It will be able to move the mouse, type, and lock or shut down this PC. You can turn this off any time on the Remote page.",
+      actions: [
+        el("button", { class: "secondary", type: "button", onclick: () => reply(false) }, "Not now"),
+        el("button", { class: "primary", type: "button", onclick: () => reply(true) }, "Allow"),
       ],
     });
   } else {
@@ -266,13 +379,13 @@ function showProgress(p) {
 
 // ------------------------------------------------------------------ wiring
 
-$("pair-new").addEventListener("click", () => { pairingWanted = true; call("open_pairing"); render(); });
-$("pair-first").addEventListener("click", () => { pairingWanted = true; call("open_pairing"); render(); });
-$("pairing-cancel").addEventListener("click", () => { pairingWanted = false; call("close_pairing"); render(); });
-$("by-ip").addEventListener("submit", (e) => {
-  e.preventDefault();
-  call("pair_with", { id: null, address: $("ip").value });
-});
+document.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => go(b.dataset.go)));
+$("back").addEventListener("click", () => go("hub"));
+$("open-radar").addEventListener("click", () => go("radar"));
+$("hub-link").addEventListener("click", () => go(connected() ? "transfer" : "radar"));
+$("clip-sync").addEventListener("change", (e) => call("set_setting", { name: "clip_sync", on: e.target.checked }));
+$("remote-allowed").addEventListener("change", (e) => call("set_setting", { name: "remote_allowed", on: e.target.checked }));
+$("clip-card").addEventListener("click", () => state && state.last_clip && call("copy_text", { text: state.last_clip.text }).then(() => toast("Copied.")));
 $("open-inbox").addEventListener("click", () => call("open_inbox"));
 $("drop").addEventListener("click", () => {
   const targets = reachable();
@@ -295,11 +408,10 @@ document.addEventListener("keydown", (e) => {
 
 listen("state", (e) => {
   state = e.payload;
-  if (state.pairing_seconds_left === 0 && pairingWanted && state.paired.length) {
-    // The window closed (paired, timed out, or stopped): fold the panel away.
-    pairingWanted = false;
-  }
   render();
+});
+listen("clip", (e) => {
+  if (e.payload.direction === "in") toast(`Copied from ${e.payload.peer}. Ready to paste.`);
 });
 listen("ask", (e) => (question ? queue.push(e.payload) : showQuestion(e.payload)));
 listen("ask-closed", (e) => {
@@ -311,10 +423,12 @@ listen("progress", (e) => showProgress(e.payload));
 listen("finished", (e) => {
   toast(e.payload.message, e.payload.ok);
   setTimeout(() => { if (Date.now() - lastTransfer > 1500) $("transfer").hidden = true; }, 2000);
-  call("get_state").then((s) => { state = s; if (e.payload.ok) pairingWanted = false; render(); });
+  if (pairingWith) { blips.get(pairingWith)?.classList.remove("calling"); pairingWith = null; }
+  if (e.payload.ok && /^Paired with/.test(e.payload.message) && view === "radar") setTimeout(() => go("hub"), 900);
+  call("get_state").then((s) => { state = s; render(); });
 });
 listen("drag", (e) => $("drop").classList.toggle("over", !!e.payload && reachable().length > 0));
 listen("dropped", (e) => sendPaths(e.payload));
 
-call("get_state").then((s) => { state = s; render(); });
+call("get_state").then((s) => { state = s; go("hub"); });
 setInterval(render, 30000); // keep "x min ago" fresh

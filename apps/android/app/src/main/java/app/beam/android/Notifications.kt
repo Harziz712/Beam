@@ -55,6 +55,14 @@ object Notifications {
             .setContentTitle("Beam is ready")
             .setContentText("Your PC can send files to this phone")
             .setContentIntent(openApp(context))
+            .addAction(
+                0, "Send clipboard",
+                PendingIntent.getActivity(
+                    context, 5,
+                    Intent(context, ClipActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY),
+                    PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)

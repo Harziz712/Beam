@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Runs inside the Android emulator job. Installs the APK, pairs it with the desktop
-# CLI (playing the PC) by typing the host's address, then has the "PC" send a file
-# and checks it lands in Downloads/Beam. Prints the screen's text at every step.
+# Runs inside the Android emulator job. Installs the APK, finds the desktop CLI
+# (playing the PC) on the radar and pairs by tapping it, sends files both ways,
+# grabs videos, drives the PC with the remote, and shares clipboards both ways.
+# Prints the screen's text at every step, and screenshots at the end.
 set -uo pipefail
 # Every adb call gets a time limit, so a hang becomes a readable failure.
 ADB_BIN=$(command -v adb)
@@ -14,7 +15,12 @@ command adb shell getprop sys.boot_completed
 APK=$(ls apps/android/app/build/outputs/apk/debug/*universal*.apk | head -1)
 BEAM=./target/release/beam
 PKG=app.beam.android
-fail() { echo "SMOKE TEST FAILED: $*"; adb logcat -d | grep -iE "beam|AndroidRuntime|FATAL" | tail -80; exit 1; }
+mkdir -p /tmp/shots
+shot() { adb exec-out screencap -p > "/tmp/shots/$1.png" 2>/dev/null || true; }
+dump_shots() {  # screenshots go into the log as base64, between markers
+  for f in /tmp/shots/*.png; do [ -s "$f" ] || continue; echo "SHOT $(basename "$f")"; base64 -w 0 "$f"; echo; echo "ENDSHOT"; done
+}
+fail() { echo "SMOKE TEST FAILED: $*"; echo "---- PC log"; tr '\r' '\n' < /tmp/pc.log 2>/dev/null | tail -30; shot zz-failure; dump_shots; adb logcat -d | grep -iE "beam|AndroidRuntime|FATAL" | tail -80; exit 1; }
 
 screen() {  # print the visible text, and keep the dump for tap()
   adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
@@ -25,6 +31,21 @@ import re
 x=open('/tmp/ui.xml',encoding='utf-8').read()
 for t in re.findall(r'text="([^"]+)"', x): print("  |", t)
 PY
+}
+
+tap_desc() {  # tap the element whose content description starts with $1
+  python3 - "$1" <<'PY' > /tmp/xy || return 1
+import re,sys,html
+x=open('/tmp/ui.xml',encoding='utf-8').read()
+for m in re.finditer(r'<node [^>]*>', x):
+    n=m.group(0)
+    t=re.search(r' content-desc="([^"]*)"', n)
+    if t and html.unescape(t.group(1)).startswith(sys.argv[1]):
+        a,b,c,d=map(int,re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',n).groups())
+        print((a+c)//2,(b+d)//2,a,b,c,d); sys.exit(0)
+sys.exit(1)
+PY
+  adb shell input tap $(cut -d' ' -f1,2 /tmp/xy)
 }
 
 tap() {  # tap the element whose text is exactly $1
@@ -96,6 +117,10 @@ adb shell pm grant $PKG android.permission.POST_NOTIFICATIONS || true
 adb shell dumpsys deviceidle whitelist +$PKG >/dev/null || true   # hides the battery card
 # Test switch (debug builds only): let Grab take the test server's links.
 adb shell "run-as $PKG mkdir -p files" && adb shell "run-as $PKG touch files/grab-any-link" || fail "couldn't set the grab test switch"
+# Test switch: the phone also announces straight to the host's "PC" (10.0.2.2:47831);
+# the PC's answers come back through the emulator's NAT, so it shows on the radar.
+adb shell "run-as $PKG sh -c 'echo 10.0.2.2:47831 > files/announce-to'" || adb shell "echo 10.0.2.2:47831 | run-as $PKG tee files/announce-to" || fail "couldn't set the discovery test switch"
+adb shell "run-as $PKG cat files/announce-to"
 
 # A pretend video site on this machine (10.0.2.2 from inside the emulator).
 mkdir -p /tmp/site
@@ -104,32 +129,47 @@ head -c 1800000 /dev/urandom > /tmp/site/clip2.mp4
 (cd /tmp/site && python3 -m http.server 8799 > /tmp/site.log 2>&1) &
 adb logcat -c
 
-# The "PC": answers yes to pairing and accepts files.
+# Discovery: forward the host's UDP 47821 to the emulator's, so the "PC" (which
+# announces itself there) shows up on the phone's radar.
+command adb emu redir add udp:47821:47821 || echo "SMOKE: udp redir failed"
+
+# The "PC": answers yes to everything, logs remote-control input instead of moving a mouse.
 mkdir -p /tmp/pc-inbox
 echo "SMOKE: starting the PC side"
-yes y 2>/dev/null | BEAM_GRAB_ANY_LINK=1 $BEAM --home /tmp/pc receive --pair --yes --port 47900 --dir /tmp/pc-inbox > /tmp/pc.log 2>&1 &
+yes y 2>/dev/null | HOSTNAME="Test PC" BEAM_GRAB_ANY_LINK=1 $BEAM --home /tmp/pc receive --yes --control log \
+  --port 47900 --discovery-port 47831 --announce-to 127.0.0.1:47821 --dir /tmp/pc-inbox > /tmp/pc.log 2>&1 &
 
 adb shell am start -n $PKG/.MainActivity || fail "launch"
 sleep 10
 adb shell pidof $PKG >/dev/null || fail "app is not running after launch (crashed?)"
-screen "first launch"
-grep -q "Pair with your PC" /tmp/ui.xml || fail "pairing card not shown"
+screen "first launch (hub)"
+shot 01-hub
+for t in Transfer Remote Grab "Shared clipboard"; do grep -q "text=\"$t\"" /tmp/ui.xml || fail "hub is missing $t"; done
 
-# 10.0.2.2 is the computer running the emulator.
-tap_class android.widget.EditText || fail "no IP field"
-adb shell input text "10.0.2.2:47900"
-sleep 1
-adb shell input keyevent 66   # Enter = Go
+# Open the radar and wait for the PC to appear on it.
+tap_desc "Find devices" || fail "no radar button"
+wait_for "Test PC" 40 || { screen "radar, nothing found"; fail "the PC never showed up on the radar"; }
+sleep 2
+screen "radar"
+shot 02-radar
+tap "Test PC" || fail "can't tap the PC on the radar"
 sleep 6
-screen "after asking to pair"
+screen "after tapping the PC"
+shot 03-words
 grep -q "Do these words match" /tmp/ui.xml || fail "pairing words not shown"
 tap "They match" || fail "no They match button"
 sleep 5
-screen "after confirming"
 grep -q "Paired with" /tmp/pc.log || { cat /tmp/pc.log; fail "PC side did not pair"; }
-grep -q "Send to" /tmp/ui.xml || fail "Send card not shown after pairing"
-echo "PAIRED OK"
+screen "after confirming"
+grep -q "Connected to Test PC" /tmp/ui.xml || fail "hub doesn't show the PC as connected"
+shot 04-connected
+echo "PAIRED OK (tapped on the radar, no address typed)"
 cat /tmp/pc.log
+
+tap "Transfer" || fail "no Transfer tile"
+sleep 2
+screen "transfer"
+grep -q "Send to Test PC" /tmp/ui.xml || fail "Send card not shown after pairing"
 
 # PC → phone. adb forward makes the phone's port 47820 reachable on the host.
 adb forward tcp:47820 tcp:47820
@@ -161,7 +201,7 @@ adb shell am start -a android.intent.action.SEND -t application/pdf \
 sleep 4
 screen "share sheet"
 grep -q "Send 1 item to" /tmp/ui.xml || fail "share dialog not shown"
-tap "This computer" || fail "PC not offered in the share dialog"
+tap "Test PC" || fail "PC not offered in the share dialog"
 for i in $(seq 1 20); do [ -f "/tmp/pc-inbox/Lecture 7 – Thermodynamics.pdf" ] && grep -q "Saved" /tmp/pc.log && break; sleep 1; done
 screen "after sharing"
 BACK=$(sha256sum "/tmp/pc-inbox/Lecture 7 – Thermodynamics.pdf" 2>/dev/null | cut -c1-64)
@@ -169,14 +209,17 @@ BACK=$(sha256sum "/tmp/pc-inbox/Lecture 7 – Thermodynamics.pdf" 2>/dev/null | 
 echo "SENT OK: phone → PC through Share → Beam, identical"
 
 # ---------------------------------------------------------------- Grab on the phone
+adb shell input keyevent 4   # Back to the hub
+sleep 2
 screen "before grab"
 for try in 1 2 3 4 5; do
-  tap "Grab" || fail "no Grab tab"
+  tap "Grab" || tap_desc "Grab" || fail "no Grab tile"
   sleep 2
-  screen "grab tab"
+  screen "grab"
   grep -q 'text="Paste"' /tmp/ui.xml && break
 done
-grep -q 'text="Paste"' /tmp/ui.xml || fail "the Grab tab didn't open"
+grep -q 'text="Paste"' /tmp/ui.xml || fail "Grab didn't open"
+shot 05-grab
 tap_class android.widget.EditText || fail "no link field on the Grab tab"
 adb shell input text "http://10.0.2.2:8799/clip.mp4"
 adb shell input keyevent 66
@@ -209,8 +252,51 @@ wait_for "Saved to your Gallery" 90 || { screen "laptop grab stuck"; cat /tmp/pc
 screen "laptop grab done"
 SIZE=$(adb shell "stat -c %s /sdcard/Movies/Beam/clip2*" | tr -d '\r' | head -1)
 [ "$SIZE" = "1800000" ] || { adb shell ls -l /sdcard/Movies/Beam/; tr '\r' '\n' < /tmp/pc.log | tail -20; fail "video from the laptop not in Movies/Beam (size '$SIZE')"; }
-grep -q "Sent .*clip2" /tmp/pc.log || { cat /tmp/pc.log; fail "the PC side didn't report the grab"; }
+grep -q "Grabbed .*clip2" /tmp/pc.log || { cat /tmp/pc.log; fail "the PC side didn't report the grab"; }
 echo "GRAB ON LAPTOP OK: the laptop grabbed it and Beamed it to the Gallery"
 
+# ---------------------------------------------------------------- Remote control
+adb shell input keyevent 4
+sleep 2
+screen "hub again"
+tap "Remote" || fail "no Remote tile"
+wait_for 'text="Connected"' 30 || { screen "remote not connected"; cat /tmp/pc.log; fail "remote didn't connect"; }
+grep -q "is controlling this computer" /tmp/pc.log || { cat /tmp/pc.log; fail "PC didn't report being controlled"; }
+screen "remote"
+shot 06-remote
+tap_desc "Touchpad" || fail "no touchpad"
+read X Y L T R B < /tmp/xy
+adb shell input swipe $((L + 40)) $((T + 60)) $((R - 40)) $((B - 80)) 500
+sleep 1
+tap "Left" || fail "no Left button"
+sleep 1
+tap "Media" || fail "no Media tab"
+sleep 1
+screen "media"
+shot 07-media
+tap_desc "Play or pause" || fail "no play/pause"
+sleep 2
+tr '\r' '\n' < /tmp/pc.log | grep "remote:" | tail -8
+grep -q "remote: Move" /tmp/pc.log || fail "touchpad moves didn't reach the PC"
+grep -q "remote: Button { button: Left, press: Click }" /tmp/pc.log || fail "click didn't reach the PC"
+grep -q "remote: Key { key: PlayPause" /tmp/pc.log || fail "play/pause didn't reach the PC"
+echo "REMOTE OK: touchpad, click and media keys reached the PC"
+
+# ---------------------------------------------------------------- Clipboard
+adb shell input keyevent 4
+sleep 1
+# Phone → PC: text shared to Beam goes to the PC's clipboard.
+adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT "'Beam clip test 42'" -n $PKG/.MainActivity
+for i in $(seq 1 15); do grep -q 'Clipboard from .*Beam clip test 42' /tmp/pc.log && break; sleep 1; done
+grep -q 'Clipboard from .*Beam clip test 42' /tmp/pc.log || { cat /tmp/pc.log; fail "phone → PC clipboard didn't arrive"; }
+# PC → phone.
+$BEAM --home /tmp/pc clip 127.0.0.1:47820 "From the PC 7" || fail "beam clip failed"
+sleep 3
+wait_for "From the PC 7" 12 || { screen "hub with clipboard"; fail "PC → phone clipboard not shown"; }
+screen "hub with clipboard"
+shot 08-clipboard
+echo "CLIPBOARD OK: both ways"
+
 adb shell pidof $PKG >/dev/null || fail "app died"
+dump_shots
 echo "SMOKE TEST PASSED"
