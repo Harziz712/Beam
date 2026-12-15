@@ -142,7 +142,14 @@ yes y 2>/dev/null | HOSTNAME="Test PC" BEAM_GRAB_ANY_LINK=1 $BEAM --home /tmp/pc
 adb shell am start -n $PKG/.MainActivity || fail "launch"
 sleep 10
 adb shell pidof $PKG >/dev/null || fail "app is not running after launch (crashed?)"
-screen "first launch (hub)"
+# A slow emulator sometimes shows Android's own "System UI isn't responding" box
+# over the app; answer Wait and look again.
+for try in 1 2 3 4 5 6; do
+  screen "first launch (hub)"
+  grep -q 'text="Transfer"' /tmp/ui.xml && break
+  grep -q "isn't responding" /tmp/ui.xml && { tap "Wait" || adb shell input keyevent 4; }
+  sleep 5
+done
 shot 01-hub
 for t in Transfer Remote Grab "Shared clipboard"; do grep -q "text=\"$t\"" /tmp/ui.xml || fail "hub is missing $t"; done
 
