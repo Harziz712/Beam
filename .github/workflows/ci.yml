@@ -32,7 +32,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build the Windows app (release)
-        run: cargo build --release -p beam-windows
+        shell: pwsh
+        run: |
+          # Shown at the bottom of the window, so you can tell which build is running.
+          $env:BEAM_BUILD = "$(Get-Date -Format 'yyyy-MM-dd') · $($env:GITHUB_SHA.Substring(0,7))"
+          cargo build --release -p beam-windows
       # A ready-to-run Beam.exe for testing, so no Rust install is needed.
       # Windows 10 and 11 already have WebView2, which it needs.
       - name: Package Beam.exe

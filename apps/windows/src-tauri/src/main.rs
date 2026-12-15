@@ -230,10 +230,51 @@ fn computer_name() -> String {
 
 // ----------------------------------------------------------------- main
 
+/// Which build this is, shown at the bottom of the window. CI sets BEAM_BUILD
+/// (date and commit); a local build says "dev".
+fn build_label() -> String {
+    format!("v{} · {}", env!("CARGO_PKG_VERSION"), option_env!("BEAM_BUILD").unwrap_or("dev"))
+}
+
+#[tauri::command]
+fn build() -> String {
+    build_label()
+}
+
+/// Opened with this flag by an older copy that is stepping aside for this one.
+const TAKE_OVER: &str = "--take-over";
+
+/// Another Beam.exe was opened while this one runs (usually in the tray). If it's
+/// a different file (a newer download), it wins: this copy quits and starts that
+/// one. Opening the same file again just shows this window.
+fn second_launch(app: &AppHandle, args: Vec<String>, cwd: String) {
+    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    let other = args.first().map(|a| {
+        let p = std::path::PathBuf::from(a);
+        if p.is_absolute() { p } else { std::path::PathBuf::from(&cwd).join(p) }
+    });
+    let other = other.and_then(|p| p.canonicalize().ok());
+    match (me, other) {
+        (Some(me), Some(other)) if me != other && !args.iter().any(|a| a == TAKE_OVER) => {
+            if std::process::Command::new(&other).arg(TAKE_OVER).spawn().is_ok() {
+                app.exit(0);
+                return;
+            }
+            show_window(app);
+        }
+        _ => show_window(app),
+    }
+}
+
 fn main() {
+    // Started by an older copy that is quitting: give it a moment to let go of
+    // Beam's ports and the one-copy lock.
+    if std::env::args().any(|a| a == TAKE_OVER) {
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+    }
     tauri::Builder::default()
-        // A second launch just brings the first window forward (two copies can't share the port).
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
+        // Only one copy runs (two can't share the port). See `second_launch`.
+        .plugin(tauri_plugin_single_instance::init(second_launch))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
@@ -302,6 +343,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            build,
             answer,
             set_setting,
             copy_text,
