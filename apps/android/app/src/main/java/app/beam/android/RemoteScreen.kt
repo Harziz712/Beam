@@ -177,7 +177,7 @@ private fun Problem(message: String, action: String, onRetry: () -> Unit) {
 @Composable
 private fun Segments(mode: String, onPick: (String) -> Unit) {
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Card).border(1.dp, Line, RoundedCornerShape(12.dp)).padding(3.dp)) {
-        listOf("screen" to "Screen", "touchpad" to "Touchpad", "media" to "Media", "slides" to "Slides", "power" to "Power").forEach { (k, label) ->
+        listOf("screen" to "Screen", "touchpad" to "Mouse", "media" to "Media", "slides" to "Slides", "power" to "Power").forEach { (k, label) ->
             val on = k == mode
             Box(
                 Modifier.weight(1f).clip(RoundedCornerShape(9.dp)).background(if (on) Amber else Color.Transparent).clickable { onPick(k) }.padding(vertical = 10.dp)

@@ -278,7 +278,7 @@ tap_desc "Screen of Test PC" || fail "can't tap the screen"
 sleep 2
 grep -q "remote: MoveTo" /tmp/pc.log || { cat /tmp/pc.log; fail "tapping the screen didn't point the PC's mouse"; }
 echo "SCREEN OK: the PC's screen shows on the phone, and tapping it clicks there"
-tap_desc "Touchpad tab" || fail "no Touchpad tab"
+tap_desc "Mouse tab" || fail "no Mouse tab"
 sleep 2
 grep -q "stopped watching this screen" /tmp/pc.log || echo "(PC still sees a watcher; it times out)"
 screen "touchpad"
