@@ -86,6 +86,19 @@ screen_size() {
 swipe_up() { screen_size; adb shell input swipe $((SCREEN_W/2)) $((SCREEN_H*6/10)) $((SCREEN_W/2)) $((SCREEN_H*3/10)) 400; }
 swipe_down() { screen_size; adb shell input swipe $((SCREEN_W/2)) $((SCREEN_H*3/10)) $((SCREEN_W/2)) $((SCREEN_H*7/10)) 400; }
 
+type_link() {  # type $1 into the focused field; slow emulators sometimes drop keys, so check and retry
+  for try in 1 2 3; do
+    adb shell input keyevent 123   # cursor to the end
+    for i in $(seq 1 60); do adb shell input keyevent 67; done 2>/dev/null   # clear
+    adb shell input text "$1"
+    sleep 1
+    adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
+    grep -q "text=\"$1\"" /tmp/ui.xml && return 0
+    echo "SMOKE: typed text came out wrong, retrying"
+  done
+  return 1
+}
+
 wait_for() {  # wait up to $2 seconds for text $1 on screen
   for i in $(seq 1 "$2"); do
     adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
@@ -228,7 +241,7 @@ done
 grep -q 'text="Paste"' /tmp/ui.xml || fail "Grab didn't open"
 shot 05-grab
 tap_class android.widget.EditText || fail "no link field on the Grab tab"
-adb shell input text "http://10.0.2.2:8799/clip.mp4"
+type_link "http://10.0.2.2:8799/clip.mp4" || fail "couldn't type the link"
 adb shell input keyevent 66
 wait_for "Grab it" 90 || { screen "no preview"; fail "Grab preview didn't appear"; }
 screen "grab preview"
@@ -250,7 +263,7 @@ screen "grab again"
 tap "Laptop" || fail "no Laptop switch"
 sleep 1
 tap_class android.widget.EditText || fail "no link field"
-adb shell input text "http://127.0.0.1:8799/clip2.mp4"   # the laptop's own address for the site
+type_link "http://127.0.0.1:8799/clip2.mp4" || fail "couldn't type the link"   # the laptop's own address for the site
 adb shell input keyevent 66
 wait_for "Grab on " 90 || { screen "no laptop preview"; fail "laptop grab preview didn't appear"; }
 screen "laptop preview"
