@@ -9,7 +9,7 @@ Your Android phone and Windows PC, one device. Files, clipboard, OTPs and laptop
 | `core/` | `beam-core`, the protocol engine: wire format, TLS 1.3 pinned to paired keys, pairing words, LAN discovery, resumable file transfer with SHA-256 checks |
 | `node/` | `beam-node`, a running device on top of the engine: the radar (devices around), tap-to-pair, getting past Windows Firewall, questions for the user, sending, receiving, remote control and the shared clipboard. Both apps use it, so they behave the same |
 | `apps/windows/` | Beam for Windows, a Tauri 2 tray app: a hub with Transfer, Remote and Grab, the radar, and the PC side of remote control and clipboard sync |
-| `remote/` | `beam-remote`, the PC side of remote control (moves the mouse, types, media keys, lock/sleep/shut down) and of the shared clipboard |
+| `remote/` | `beam-remote`, the PC side of remote control (moves the mouse, types, media keys, lock/sleep/shut down), screen sharing (captures the screen with the pointer, shrinks it, JPEG) and the shared clipboard |
 | `apps/android/` | Beam for Android: Kotlin + Jetpack Compose screens over the same Rust engine (`apps/android/rust`, loaded through JNI) |
 | `grab/` | `beam-grab`, the PC side of Grab: fetches the official yt-dlp release, checks its SHA-256, keeps it up to date, and turns its output into progress and plain-English errors |
 | `cli/` | `beam`, a command-line tool for testing pairing and transfers between machines |
@@ -45,8 +45,9 @@ No IP addresses to type. If Windows Firewall blocks Beam, pairing still works: t
 
 ## Remote: control your PC from the phone
 
-On the phone, open **Remote** from the home screen. The first time, the PC asks **Let … control this PC?**: click **Allow**.
+On the phone, open **Remote** from the home screen. The first time, the PC asks **Let … see and control this PC?**: click **Allow**.
 
+- **Screen:** the PC's screen, live on the phone. Tap to click there, drag to point, hold for a right-click, hold then drag to drag, pinch to zoom, two fingers to scroll. **Full screen** turns the phone sideways. While a phone watches, the PC shows a red "… is viewing this screen" bar with **Stop**. Pictures are only sent when the screen changes, at most ~15 a second, sized for the phone.
 - **Touchpad:** move one finger to move the mouse, tap to click, hold then drag to drag, two fingers to scroll, two-finger tap to right-click. Shortcut chips for Esc, Tab, Alt+Tab, Copy, Paste, Undo, Show desktop and Start. The keyboard button types on the PC with the phone's keyboard.
 - **Media:** play/pause, previous, next, volume. The phone's volume buttons change the PC's volume while this screen is open.
 - **Slides:** a big Next button, Previous, Start (F5) and End. Volume buttons work too.

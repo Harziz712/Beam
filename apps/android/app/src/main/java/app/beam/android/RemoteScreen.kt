@@ -85,7 +85,9 @@ import kotlin.math.sqrt
 fun RemoteScreen(state: BeamState, activity: MainActivity, onBack: () -> Unit, onRadar: () -> Unit) {
     val pc = state.connected ?: state.paired.firstOrNull { it.address != null }
     val link by Beam.remote.collectAsState()
-    var mode by rememberSaveable { mutableStateOf("touchpad") }
+    var mode by rememberSaveable { mutableStateOf("screen") }
+    var full by rememberSaveable { mutableStateOf(false) }
+    var keyboard by remember { mutableStateOf(false) }
 
     // Connect while this screen is open; let go when leaving.
     DisposableEffect(pc?.id) {
@@ -103,26 +105,34 @@ fun RemoteScreen(state: BeamState, activity: MainActivity, onBack: () -> Unit, o
         onDispose { activity.volumeKeys = null }
     }
 
-    Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        ScreenTop("Remote", onBack) { if (pc != null) LinkChip(link) }
+    androidx.activity.compose.BackHandler(enabled = full) { full = false }
+    Column(
+        Modifier.fillMaxSize().imePadding().then(if (full) Modifier else Modifier.padding(horizontal = 16.dp, vertical = 12.dp)),
+        verticalArrangement = Arrangement.spacedBy(if (full) 0.dp else 12.dp),
+    ) {
+        if (!full) ScreenTop("Remote", onBack) { if (pc != null) LinkChip(link) }
         if (pc == null) {
             NoPc(onRadar)
             return@Column
         }
-        when (link.state) {
-            "denied" -> Problem(link.message ?: "${pc.name} said no.", "Try again") { BeamCore.remoteConnect(pc.id) }
-            "closed" -> Problem(link.message ?: "Disconnected from ${pc.name}.", "Reconnect") { BeamCore.remoteConnect(pc.id) }
-            "connecting" -> Text("Connecting to ${pc.name}… The first time, click Allow on the PC.", color = Muted, fontSize = 13.sp)
+        if (!full) {
+            when (link.state) {
+                "denied" -> Problem(link.message ?: "${pc.name} said no.", "Try again") { BeamCore.remoteConnect(pc.id) }
+                "closed" -> Problem(link.message ?: "Disconnected from ${pc.name}.", "Reconnect") { BeamCore.remoteConnect(pc.id) }
+                "connecting" -> Text("Connecting to ${pc.name}… The first time, click Allow on the PC.", color = Muted, fontSize = 13.sp)
+            }
+            Segments(mode) { mode = it }
         }
-        Segments(mode) { mode = it }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (mode) {
-                "touchpad" -> TouchpadTab()
+                "screen" -> ScreenTab(pc, link.state == "ready", full, onFull = { full = it }, onKeyboard = { keyboard = !keyboard })
+                "touchpad" -> TouchpadTab(keyboard) { keyboard = !keyboard }
                 "media" -> MediaTab()
                 "slides" -> SlidesTab()
                 else -> PowerTab(pc.name)
             }
         }
+        if (keyboard && (mode == "screen" || mode == "touchpad")) Typing { keyboard = false }
     }
 }
 
@@ -167,12 +177,13 @@ private fun Problem(message: String, action: String, onRetry: () -> Unit) {
 @Composable
 private fun Segments(mode: String, onPick: (String) -> Unit) {
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Card).border(1.dp, Line, RoundedCornerShape(12.dp)).padding(3.dp)) {
-        listOf("touchpad" to "Touchpad", "media" to "Media", "slides" to "Slides", "power" to "Power").forEach { (k, label) ->
+        listOf("screen" to "Screen", "touchpad" to "Mouse", "media" to "Media", "slides" to "Slides", "power" to "Power").forEach { (k, label) ->
             val on = k == mode
             Box(
-                Modifier.weight(1f).clip(RoundedCornerShape(9.dp)).background(if (on) Amber else Color.Transparent).clickable { onPick(k) }.padding(vertical = 10.dp),
+                Modifier.weight(1f).clip(RoundedCornerShape(9.dp)).background(if (on) Amber else Color.Transparent).clickable { onPick(k) }.padding(vertical = 10.dp)
+                    .semantics { contentDescription = "$label tab" },
                 contentAlignment = Alignment.Center,
-            ) { Text(label, color = if (on) Ink else Muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
+            ) { Text(label, color = if (on) Ink else Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
         }
     }
 }
@@ -182,11 +193,10 @@ private fun Segments(mode: String, onPick: (String) -> Unit) {
 private data class Ripple(val at: Offset, val id: Long)
 
 @Composable
-private fun TouchpadTab() {
+private fun TouchpadTab(keyboard: Boolean, onKeyboard: () -> Unit) {
     val view = LocalView.current
     val ripples = remember { mutableStateListOf<Ripple>() }
     val scope = rememberCoroutineScope()
-    var keyboard by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
         // Shortcuts people reach for most.
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -225,12 +235,11 @@ private fun TouchpadTab() {
             PadButton("Left", Modifier.weight(1f)) { Remote.click(0) }
             Box(
                 Modifier.width(64.dp).fillMaxSize().clip(RoundedCornerShape(16.dp)).background(if (keyboard) Amber else Card).border(1.dp, Line, RoundedCornerShape(16.dp))
-                    .clickable { keyboard = !keyboard }.semantics { contentDescription = "Keyboard" },
+                    .clickable(onClick = onKeyboard).semantics { contentDescription = "Keyboard" },
                 contentAlignment = Alignment.Center,
             ) { Image(painterResource(R.drawable.ic_keyboard), null, Modifier.size(24.dp), colorFilter = ColorFilter.tint(if (keyboard) Ink else Text1)) }
             PadButton("Right", Modifier.weight(1f)) { Remote.click(1) }
         }
-        if (keyboard) Typing { keyboard = false }
     }
 }
 

@@ -112,6 +112,7 @@ function render() {
   renderHub();
   renderRadar();
   renderRemote();
+  renderViewed();
   renderTransfer();
 }
 
@@ -217,11 +218,20 @@ function tapBlip(d) {
   call("pair_with", { id: d.id, address: null }).catch(() => {});
 }
 
+function renderViewed() {
+  const v = state.screen_viewer;
+  $("viewed").hidden = !v;
+  if (v) $("viewed-text").textContent = `${v} is viewing this screen`;
+}
+
 function renderRemote() {
   $("remote-allowed").checked = state.remote_allowed;
-  const live = !!state.controlled_by;
+  const live = !!state.controlled_by || !!state.screen_viewer;
   $("remote-hero").dataset.live = live ? "yes" : (state.remote_allowed ? "no" : "off");
-  if (live) {
+  if (state.screen_viewer && !state.controlled_by) {
+    $("remote-title").textContent = `${state.screen_viewer} is viewing this screen`;
+    $("remote-sub").textContent = "Press Stop at the top to end it.";
+  } else if (live) {
     $("remote-title").textContent = `${state.controlled_by} is controlling this PC`;
     $("remote-sub").textContent = "Mouse, keyboard and media keys are coming from the phone.";
   } else if (!state.remote_allowed) {
@@ -299,8 +309,8 @@ function showQuestion(q) {
     });
   } else if (q.kind === "remote") {
     sheet({
-      title: `Let ${q.from} control this PC?`,
-      sub: "It will be able to move the mouse, type, and lock or shut down this PC. You can turn this off any time on the Remote page.",
+      title: `Let ${q.from} see and control this PC?`,
+      sub: "It will be able to see this screen, move the mouse, type, and lock or shut down this PC. You can turn this off any time on the Remote page.",
       actions: [
         el("button", { class: "secondary", type: "button", onclick: () => reply(false) }, "Not now"),
         el("button", { class: "primary", type: "button", onclick: () => reply(true) }, "Allow"),
@@ -381,6 +391,7 @@ function showProgress(p) {
 
 document.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => go(b.dataset.go)));
 $("back").addEventListener("click", () => go("hub"));
+$("viewed-stop").addEventListener("click", () => call("stop_screen"));
 $("open-radar").addEventListener("click", () => go("radar"));
 $("hub-link").addEventListener("click", () => go(connected() ? "transfer" : "radar"));
 $("clip-sync").addEventListener("change", (e) => call("set_setting", { name: "clip_sync", on: e.target.checked }));

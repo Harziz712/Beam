@@ -67,6 +67,12 @@ fn answer(node: State<'_, Node>, id: u64, yes: bool) {
     node.answer(id, yes);
 }
 
+/// Stop sharing the screen with the phone watching it.
+#[tauri::command]
+fn stop_screen(node: State<'_, Node>) {
+    node.stop_screen();
+}
+
 /// `clip_sync` or `remote_allowed`.
 #[tauri::command]
 fn set_setting(node: State<'_, Node>, name: String, on: bool) -> Result<(), String> {
@@ -294,6 +300,8 @@ fn main() {
             node.set_grabber(ytdlp.clone());
             // The phone can drive this PC once the user allows it.
             node.set_controller(Arc::new(beam_remote::Desktop::new()));
+            // ...and watch this screen (same one-time Allow; a banner shows while it does).
+            node.set_screen_source(Arc::new(beam_remote::Screen::new()));
             // Whatever is copied here goes to the phone (while sharing is on).
             let n = node.clone();
             beam_remote::watch_clipboard(std::time::Duration::from_millis(600), move |text| {
@@ -347,6 +355,7 @@ fn main() {
             answer,
             set_setting,
             copy_text,
+            stop_screen,
             open_pairing,
             close_pairing,
             pair_with,

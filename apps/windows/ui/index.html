@@ -17,6 +17,13 @@
     <button class="icon-btn" id="open-radar" type="button" aria-label="Find devices"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4M19 5a10 10 0 0 1 0 14M5 19A10 10 0 0 1 5 5"/></svg></button>
   </header>
 
+  <!-- While a phone watches this screen: always visible, with Stop -->
+  <div class="viewed" id="viewed" hidden role="status">
+    <span class="rec" aria-hidden="true"></span>
+    <span class="text" id="viewed-text"></span>
+    <button class="stop" id="viewed-stop" type="button">Stop</button>
+  </div>
+
   <div class="g-for card" id="g-for" hidden aria-live="polite">
     <div class="row-head"><span class="strong" id="g-for-title"></span><span class="mono" id="g-for-pct"></span></div>
     <div class="bar"><span id="g-for-fill"></span></div>
@@ -145,6 +152,7 @@
         <div><b>Keyboard</b><span>Type with your phone's keyboard</span></div>
         <div><b>Media</b><span>Play, pause, skip, volume</span></div>
         <div><b>Slides</b><span>Next and previous, with volume keys too</span></div>
+        <div><b>Screen</b><span>See this screen live and tap to click</span></div>
         <div><b>Power</b><span>Lock, sleep or shut down this PC</span></div>
         <div><b>Shortcuts</b><span>Copy, paste, Alt+Tab, show desktop</span></div>
       </div>

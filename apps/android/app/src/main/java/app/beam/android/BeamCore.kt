@@ -62,6 +62,11 @@ object BeamCore {
 
     external fun remoteDisconnect()
 
+    /** Watch a paired PC's screen, pictures at most [maxWidth] wide; `screen` events report progress. */
+    external fun screenConnect(id: String, maxWidth: Int): String?
+
+    external fun screenDisconnect()
+
     /** One remote action; see `remoteInput` in apps/android/rust/src/lib.rs for [kind]. False if not connected. */
     external fun remoteInput(kind: Int, a: Int, b: Int, text: String?): Boolean
 }
@@ -76,6 +81,8 @@ object Remote {
     fun key(name: String, mods: Int = 0) = BeamCore.remoteInput(5, 0, mods, name)
     fun combo(mods: Int, ch: Char) = BeamCore.remoteInput(5, 0, mods, "char:$ch")
     fun power(action: Int) = BeamCore.remoteInput(6, action, 0, null)
+    /** Put the pointer at ([fx], [fy]), fractions 0..1 across and down the shared screen. */
+    fun pointAt(fx: Float, fy: Float) = BeamCore.remoteInput(7, (fx.coerceIn(0f, 1f) * 65535).toInt(), (fy.coerceIn(0f, 1f) * 65535).toInt(), null)
     const val CTRL = 1
     const val ALT = 2
     const val SHIFT = 4
@@ -98,4 +105,7 @@ interface BeamListener {
 
     /** A paired PC shared its clipboard: put [text] on this phone's clipboard. */
     fun onClipboard(text: String)
+
+    /** A picture of the PC screen being watched, as a JPEG. Called on a background thread. */
+    fun onScreenFrame(jpeg: ByteArray, width: Int, height: Int)
 }

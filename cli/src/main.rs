@@ -254,6 +254,8 @@ impl beam_node::Ui for Console {
             "clip" if v["direction"] == "out" => println!("Clipboard sent to {}: {:?}", v["peer"].as_str().unwrap_or("?"), v["text"].as_str().unwrap_or("")),
             "clip" => println!("Clipboard from {}: {:?}", v["peer"].as_str().unwrap_or("?"), v["text"].as_str().unwrap_or("")),
             "remote" if v["state"] == "controlled" => println!("{} is controlling this computer.", v["peer"].as_str().unwrap_or("?")),
+            "screen" if v["state"] == "viewed" => println!("{} is watching this screen.", v["peer"].as_str().unwrap_or("?")),
+            "screen" if v["state"] == "ended" => println!("{} stopped watching this screen.", v["peer"].as_str().unwrap_or("?")),
             "grab" if v["origin"] == "for" && v["stage"] == "fetch" => println!("Grabbing a video for {}…", v["peer"].as_str().unwrap_or("?")),
             _ => {}
         }
@@ -293,8 +295,14 @@ fn cmd_receive(home: &std::path::Path, args: &[String]) -> io::Result<()> {
     *console.node.lock().unwrap() = Some(node.clone());
     node.set_grabber(Arc::new(beam_grab::YtDlp::new(home)));
     match control {
-        Some("log") => node.set_controller(Arc::new(beam_remote::Desktop::with_log(Some(Box::new(|l| println!("remote: {l}")))))),
-        Some("yes") => node.set_controller(Arc::new(beam_remote::Desktop::new())),
+        Some("log") => {
+            node.set_controller(Arc::new(beam_remote::Desktop::with_log(Some(Box::new(|l| println!("remote: {l}"))))));
+            node.set_screen_source(Arc::new(beam_remote::Screen::test_pattern()));
+        }
+        Some("yes") => {
+            node.set_controller(Arc::new(beam_remote::Desktop::new()));
+            node.set_screen_source(Arc::new(beam_remote::Screen::new()));
+        }
         _ => {}
     }
     if args.iter().any(|a| a == "--clipboard") {

@@ -86,6 +86,19 @@ screen_size() {
 swipe_up() { screen_size; adb shell input swipe $((SCREEN_W/2)) $((SCREEN_H*6/10)) $((SCREEN_W/2)) $((SCREEN_H*3/10)) 400; }
 swipe_down() { screen_size; adb shell input swipe $((SCREEN_W/2)) $((SCREEN_H*3/10)) $((SCREEN_W/2)) $((SCREEN_H*7/10)) 400; }
 
+type_link() {  # type $1 into the focused field; slow emulators sometimes drop keys, so check and retry
+  for try in 1 2 3; do
+    adb shell input keyevent 123   # cursor to the end
+    for i in $(seq 1 60); do adb shell input keyevent 67; done 2>/dev/null   # clear
+    adb shell input text "$1"
+    sleep 1
+    adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
+    grep -q "text=\"$1\"" /tmp/ui.xml && return 0
+    echo "SMOKE: typed text came out wrong, retrying"
+  done
+  return 1
+}
+
 wait_for() {  # wait up to $2 seconds for text $1 on screen
   for i in $(seq 1 "$2"); do
     adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
@@ -228,7 +241,7 @@ done
 grep -q 'text="Paste"' /tmp/ui.xml || fail "Grab didn't open"
 shot 05-grab
 tap_class android.widget.EditText || fail "no link field on the Grab tab"
-adb shell input text "http://10.0.2.2:8799/clip.mp4"
+type_link "http://10.0.2.2:8799/clip.mp4" || fail "couldn't type the link"
 adb shell input keyevent 66
 wait_for "Grab it" 90 || { screen "no preview"; fail "Grab preview didn't appear"; }
 screen "grab preview"
@@ -250,7 +263,7 @@ screen "grab again"
 tap "Laptop" || fail "no Laptop switch"
 sleep 1
 tap_class android.widget.EditText || fail "no link field"
-adb shell input text "http://127.0.0.1:8799/clip2.mp4"   # the laptop's own address for the site
+type_link "http://127.0.0.1:8799/clip2.mp4" || fail "couldn't type the link"   # the laptop's own address for the site
 adb shell input keyevent 66
 wait_for "Grab on " 90 || { screen "no laptop preview"; fail "laptop grab preview didn't appear"; }
 screen "laptop preview"
@@ -269,18 +282,30 @@ screen "hub again"
 tap "Remote" || fail "no Remote tile"
 wait_for 'text="Connected"' 30 || { screen "remote not connected"; cat /tmp/pc.log; fail "remote didn't connect"; }
 grep -q "is controlling this computer" /tmp/pc.log || { cat /tmp/pc.log; fail "PC didn't report being controlled"; }
-screen "remote"
-shot 06-remote
+# The Screen tab opens first: the PC's (test) screen should be showing.
+wait_for 'content-desc="Screen of Test PC' 30 || { screen "no screen picture"; cat /tmp/pc.log; fail "the PC screen never showed"; }
+grep -q "is watching this screen" /tmp/pc.log || { cat /tmp/pc.log; fail "PC didn't report being watched"; }
+screen "screen"
+shot 06-screen
+tap_desc "Screen of Test PC" || fail "can't tap the screen"
+sleep 2
+grep -q "remote: MoveTo" /tmp/pc.log || { cat /tmp/pc.log; fail "tapping the screen didn't point the PC's mouse"; }
+echo "SCREEN OK: the PC's screen shows on the phone, and tapping it clicks there"
+tap_desc "Mouse tab" || fail "no Mouse tab"
+sleep 2
+grep -q "stopped watching this screen" /tmp/pc.log || echo "(PC still sees a watcher; it times out)"
+screen "touchpad"
+shot 07-touchpad
 tap_desc "Touchpad" || fail "no touchpad"
 read X Y L T R B < /tmp/xy
 adb shell input swipe $((L + 40)) $((T + 60)) $((R - 40)) $((B - 80)) 500
 sleep 1
 tap "Left" || fail "no Left button"
 sleep 1
-tap "Media" || fail "no Media tab"
+tap_desc "Media tab" || fail "no Media tab"
 sleep 1
 screen "media"
-shot 07-media
+shot 08-media
 tap_desc "Play or pause" || fail "no play/pause"
 sleep 2
 tr '\r' '\n' < /tmp/pc.log | grep "remote:" | tail -8
@@ -301,7 +326,7 @@ $BEAM --home /tmp/pc clip 127.0.0.1:47820 "From the PC 7" || fail "beam clip fai
 sleep 3
 wait_for "From the PC 7" 12 || { screen "hub with clipboard"; fail "PC → phone clipboard not shown"; }
 screen "hub with clipboard"
-shot 08-clipboard
+shot 09-clipboard
 echo "CLIPBOARD OK: both ways"
 
 adb shell pidof $PKG >/dev/null || fail "app died"

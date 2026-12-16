@@ -18,6 +18,7 @@
 //! | `grab`       | [`grab::GrabEvent`]: a video being grabbed from a link          |
 //! | `remote`     | `{state, peer, message}`: this device's remote-control link     |
 //! | `clip`       | [`ClipView`]: a clipboard shared in either direction            |
+//! | `screen`     | `{state, peer, message}`: watching a screen, or being watched   |
 //!
 //! **Finding each other.** Devices announce themselves on the network every second
 //! and answer each other's announcements (see `beam_core::discovery`). Any device
@@ -34,7 +35,7 @@
 pub mod grab;
 
 use beam_core::discovery::{self, Announce, Beacon, CallMe, Platform, DISCOVERY_PORT};
-use beam_core::remote::InputEvent;
+use beam_core::remote::{InputEvent, Shot};
 use beam_core::frame::FileMeta;
 use beam_core::secure::{is_not_paired, DeviceKey, Fingerprint, Tls, TrustStore};
 use beam_core::session::{self, Host, Remote, Served};
@@ -134,6 +135,14 @@ pub trait Ui: Send + Sync + 'static {
     }
     /// A paired device shared its clipboard: put `text` on this device's clipboard.
     fn clipboard(&self, _text: &str) {}
+    /// A picture of the screen being watched (see [`Node::screen_connect`]). The
+    /// next one is asked for when this returns, so draw (or decode) it here.
+    fn screen_frame(&self, _shot: &Shot) {}
+}
+
+/// Takes pictures of this device's screen for a phone to watch (the PC app sets one).
+pub trait ScreenSource: Send + Sync {
+    fn capture(&self, max_width: u16) -> Result<Shot, String>;
 }
 
 /// Drives this device's mouse and keyboard for remote control (the PC app sets one).
@@ -178,6 +187,8 @@ pub struct StateView {
     pub can_be_controlled: bool,
     /// The device controlling this one right now.
     pub controlled_by: Option<String>,
+    /// The device watching this screen right now.
+    pub screen_viewer: Option<String>,
     /// The latest clipboard shared either way.
     pub last_clip: Option<ClipView>,
 }
@@ -290,6 +301,12 @@ struct Inner {
     remote_ok: Mutex<HashSet<Fingerprint>>,
     controller: Mutex<Option<Arc<dyn Controller>>>,
     controlled_by: Mutex<Option<String>>,
+    screen_source: Mutex<Option<Arc<dyn ScreenSource>>>,
+    screen_viewer: Mutex<Option<String>>,
+    /// The user pressed Stop on screen sharing.
+    screen_stop: AtomicBool,
+    /// This device's open screen watch, by id; a different id means "stop".
+    screen_watch: AtomicU64,
     /// This device's open remote link: its id, and where inputs go.
     remote_tx: Mutex<Option<(u64, mpsc::Sender<InputEvent>)>>,
     last_clip: Mutex<Option<ClipView>>,
@@ -338,6 +355,10 @@ impl Node {
                 remote_ok: Mutex::new(HashSet::new()),
                 controller: Mutex::new(None),
                 controlled_by: Mutex::new(None),
+                screen_source: Mutex::new(None),
+                screen_viewer: Mutex::new(None),
+                screen_stop: AtomicBool::new(false),
+                screen_watch: AtomicU64::new(0),
                 remote_tx: Mutex::new(None),
                 last_clip: Mutex::new(None),
                 clip_seen: Mutex::new(String::new()),
@@ -425,6 +446,7 @@ impl Node {
             remote_allowed: settings.remote_allowed,
             can_be_controlled: i.controller.lock().unwrap().is_some(),
             controlled_by: i.controlled_by.lock().unwrap().clone(),
+            screen_viewer: i.screen_viewer.lock().unwrap().clone(),
             last_clip: i.last_clip.lock().unwrap().clone(),
         }
     }
@@ -602,6 +624,60 @@ impl Node {
             emit("closed", why);
         });
         Ok(())
+    }
+
+    /// Let paired devices watch this screen (after the same one-time "Allow").
+    pub fn set_screen_source(&self, s: Arc<dyn ScreenSource>) {
+        *self.inner.screen_source.lock().unwrap() = Some(s);
+    }
+
+    /// Stop sharing this screen with whoever is watching.
+    pub fn stop_screen(&self) {
+        self.inner.screen_stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Watch a paired device's screen; pictures go to [`Ui::screen_frame`], at most
+    /// `max_width` wide. `screen` events report connecting/ready/denied/closed.
+    pub fn screen_connect(&self, id: &str, max_width: u16) -> Result<(), String> {
+        let (name, fp) = self.resolve_send(id)?;
+        let watch = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        self.inner.screen_watch.store(watch, Ordering::SeqCst);
+        let node = self.clone();
+        thread::spawn(move || {
+            let i = &node.inner;
+            let emit = |state: &str, message: Option<String>| i.ui.emit("screen", json!({ "state": state, "peer": name, "id": fp.to_hex(), "message": message }));
+            emit("connecting", None);
+            let mut link = match node.reach(&fp).and_then(|tcp| session::open_screen(&i.tls, tcp, &i.me, max_width)) {
+                Ok(l) => l,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return emit("denied", Some(e.to_string())),
+                Err(e) => return emit("closed", Some(sentence(&e))),
+            };
+            emit("ready", None);
+            let why = loop {
+                if i.screen_watch.load(Ordering::SeqCst) != watch {
+                    break None;
+                }
+                match link.next_shot() {
+                    Ok(shot) => {
+                        i.ui.screen_frame(&shot);
+                        if link.shown().is_err() {
+                            break Some(format!("Lost the connection to {name}."));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {
+                        break Some(if e.to_string() == "stopped" { format!("{name} stopped sharing its screen.") } else { e.to_string() });
+                    }
+                    Err(_) => break Some(format!("Lost the connection to {name}.")),
+                }
+            };
+            link.close();
+            emit("closed", why);
+        });
+        Ok(())
+    }
+
+    pub fn screen_disconnect(&self) {
+        self.inner.screen_watch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Send one action over the open remote link. False if there is none.
@@ -1064,6 +1140,7 @@ impl Node {
             }
             Ok(Served::GrabFailed(r, reason)) => self.finished(false, format!("Couldn't grab that video for {}: {reason}", r.name)),
             Ok(Served::Clipboard(_)) => {}
+            Ok(Served::ScreenEnded(_, _)) => {}
             Ok(Served::RemoteEnded(r, _)) => {
                 let mut by = i.controlled_by.lock().unwrap();
                 if by.as_deref() == Some(r.name.as_str()) {
@@ -1208,6 +1285,26 @@ struct NodeHost {
     grab_job: Option<(u64, Option<Site>)>,
 }
 
+impl NodeHost {
+    /// Remote control and screen sharing: switched on here, and allowed for this device once.
+    fn permit(&mut self, remote: &Remote) -> Result<(), String> {
+        let node = self.node.clone();
+        let i = &node.inner;
+        if !i.settings.lock().unwrap().remote_allowed {
+            return Err(format!("Remote control is turned off on {}. Turn it on in Beam there.", i.me.device_name));
+        }
+        if !i.remote_ok.lock().unwrap().contains(&remote.key) {
+            let from = remote.name.clone();
+            if !node.ask(|id| Question::Remote { id, from }) {
+                return Err(format!("{} said no.", i.me.device_name));
+            }
+            i.remote_ok.lock().unwrap().insert(remote.key);
+            node.save_remote_ok();
+        }
+        Ok(())
+    }
+}
+
 impl Host for NodeHost {
     fn grab(&mut self, remote: &Remote, link: &str, quality: u8, status: &mut dyn FnMut(u8, u64, u64, u64)) -> Result<PathBuf, String> {
         let node = self.node.clone();
@@ -1282,21 +1379,47 @@ impl Host for NodeHost {
         if i.controller.lock().unwrap().is_none() {
             return Err(format!("{} can't be controlled.", i.me.device_name));
         }
-        if !i.settings.lock().unwrap().remote_allowed {
-            return Err(format!("Remote control is turned off on {}. Turn it on in Beam there.", i.me.device_name));
-        }
-        if !i.remote_ok.lock().unwrap().contains(&remote.key) {
-            let from = remote.name.clone();
-            if !node.ask(|id| Question::Remote { id, from }) {
-                return Err(format!("{} said no.", i.me.device_name));
-            }
-            i.remote_ok.lock().unwrap().insert(remote.key);
-            node.save_remote_ok();
-        }
+        self.permit(remote)?;
         *i.controlled_by.lock().unwrap() = Some(remote.name.clone());
         i.ui.emit("remote", json!({ "state": "controlled", "peer": remote.name }));
         node.push_state();
         Ok(())
+    }
+
+    fn allow_screen(&mut self, remote: &Remote) -> Result<(), String> {
+        let node = self.node.clone();
+        let i = &node.inner;
+        if i.screen_source.lock().unwrap().is_none() {
+            return Err(format!("{} can't share its screen.", i.me.device_name));
+        }
+        self.permit(remote)?;
+        i.screen_stop.store(false, Ordering::SeqCst);
+        *i.screen_viewer.lock().unwrap() = Some(remote.name.clone());
+        i.ui.emit("screen", json!({ "state": "viewed", "peer": remote.name }));
+        node.push_state();
+        Ok(())
+    }
+
+    fn capture(&mut self, _remote: &Remote, max_width: u16) -> Result<Shot, String> {
+        let src = self.node.inner.screen_source.lock().unwrap().clone();
+        src.ok_or_else(|| "This device can't share its screen.".to_string())?.capture(max_width)
+    }
+
+    fn screen_stopped(&mut self, _remote: &Remote) -> bool {
+        let i = &self.node.inner;
+        i.screen_stop.load(Ordering::SeqCst) || !i.settings.lock().unwrap().remote_allowed
+    }
+
+    fn screen_ended(&mut self, remote: &Remote) {
+        let i = &self.node.inner;
+        {
+            let mut v = i.screen_viewer.lock().unwrap();
+            if v.as_deref() == Some(remote.name.as_str()) {
+                *v = None;
+            }
+        }
+        i.ui.emit("screen", json!({ "state": "ended", "peer": remote.name }));
+        self.node.push_state();
     }
 
     fn input(&mut self, _remote: &Remote, event: &InputEvent) {
@@ -1427,6 +1550,10 @@ mod tests {
         }
         fn clipboard(&self, text: &str) {
             self.events.lock().unwrap().push(("set-clipboard".into(), json!(text)));
+            self.changed.notify_all();
+        }
+        fn screen_frame(&self, shot: &Shot) {
+            self.events.lock().unwrap().push(("frame".into(), json!({ "w": shot.width, "n": shot.jpeg[2] })));
             self.changed.notify_all();
         }
     }
@@ -1704,6 +1831,51 @@ mod tests {
         phone.1.wait_finished(1);
         pc.1.wait_finished(1);
         (pc, phone)
+    }
+
+    /// A screen whose picture changes every time.
+    struct Moving(AtomicU64);
+    impl ScreenSource for Moving {
+        fn capture(&self, max_width: u16) -> Result<Shot, String> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) as u8;
+            Ok(Shot { width: max_width, height: 10, jpeg: vec![0xFF, 0xD8, n] })
+        }
+    }
+
+    #[test]
+    fn phone_watches_the_pc_screen_until_the_pc_stops() {
+        let ((pc, pc_ui, _), (phone, phone_ui, _)) = paired_pair();
+        let pc_id = pc.fingerprint().to_hex();
+        phone.screen_connect(&pc_id, 800).unwrap();
+        let denied = phone_ui.wait_event("screen", |v| v["state"] == "denied");
+        assert!(denied["message"].as_str().unwrap().contains("can't share its screen"), "{denied}");
+
+        pc.set_screen_source(Arc::new(Moving(AtomicU64::new(0))));
+        phone.screen_connect(&pc_id, 800).unwrap();
+        pc_ui.wait_event("ask", |v| v["kind"] == "remote"); // the one-time Allow
+        phone_ui.wait_event("screen", |v| v["state"] == "ready");
+        phone_ui.wait_event("frame", |v| v["n"] == 3);
+        assert_eq!(phone_ui.wait_event("frame", |_| true)["w"], 800);
+        pc_ui.wait_event("screen", |v| v["state"] == "viewed");
+        assert_eq!(pc.state().screen_viewer.as_deref(), Some("Phone"));
+
+        pc.stop_screen();
+        let closed = phone_ui.wait_event("screen", |v| v["state"] == "closed");
+        assert_eq!(closed["message"], "PC stopped sharing its screen.");
+        pc_ui.wait_event("screen", |v| v["state"] == "ended");
+        assert_eq!(pc.state().screen_viewer, None);
+
+        // Allowed once: watching again needs no question, and the phone can leave.
+        let asks = pc_ui.events.lock().unwrap().iter().filter(|(e, _)| e == "ask").count();
+        phone.screen_connect(&pc_id, 640).unwrap();
+        phone_ui.wait_event("frame", |v| v["w"] == 640);
+        phone.screen_disconnect();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pc.state().screen_viewer.is_some() {
+            assert!(Instant::now() < deadline, "PC still thinks it is watched");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(pc_ui.events.lock().unwrap().iter().filter(|(e, _)| e == "ask").count(), asks);
     }
 
     #[test]
