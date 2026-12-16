@@ -269,18 +269,30 @@ screen "hub again"
 tap "Remote" || fail "no Remote tile"
 wait_for 'text="Connected"' 30 || { screen "remote not connected"; cat /tmp/pc.log; fail "remote didn't connect"; }
 grep -q "is controlling this computer" /tmp/pc.log || { cat /tmp/pc.log; fail "PC didn't report being controlled"; }
-screen "remote"
-shot 06-remote
+# The Screen tab opens first: the PC's (test) screen should be showing.
+wait_for 'content-desc="Screen of Test PC' 30 || { screen "no screen picture"; cat /tmp/pc.log; fail "the PC screen never showed"; }
+grep -q "is watching this screen" /tmp/pc.log || { cat /tmp/pc.log; fail "PC didn't report being watched"; }
+screen "screen"
+shot 06-screen
+tap_desc "Screen of Test PC" || fail "can't tap the screen"
+sleep 2
+grep -q "remote: MoveTo" /tmp/pc.log || { cat /tmp/pc.log; fail "tapping the screen didn't point the PC's mouse"; }
+echo "SCREEN OK: the PC's screen shows on the phone, and tapping it clicks there"
+tap_desc "Touchpad tab" || fail "no Touchpad tab"
+sleep 2
+grep -q "stopped watching this screen" /tmp/pc.log || echo "(PC still sees a watcher; it times out)"
+screen "touchpad"
+shot 07-touchpad
 tap_desc "Touchpad" || fail "no touchpad"
 read X Y L T R B < /tmp/xy
 adb shell input swipe $((L + 40)) $((T + 60)) $((R - 40)) $((B - 80)) 500
 sleep 1
 tap "Left" || fail "no Left button"
 sleep 1
-tap "Media" || fail "no Media tab"
+tap_desc "Media tab" || fail "no Media tab"
 sleep 1
 screen "media"
-shot 07-media
+shot 08-media
 tap_desc "Play or pause" || fail "no play/pause"
 sleep 2
 tr '\r' '\n' < /tmp/pc.log | grep "remote:" | tail -8
@@ -301,7 +313,7 @@ $BEAM --home /tmp/pc clip 127.0.0.1:47820 "From the PC 7" || fail "beam clip fai
 sleep 3
 wait_for "From the PC 7" 12 || { screen "hub with clipboard"; fail "PC → phone clipboard not shown"; }
 screen "hub with clipboard"
-shot 08-clipboard
+shot 09-clipboard
 echo "CLIPBOARD OK: both ways"
 
 adb shell pidof $PKG >/dev/null || fail "app died"

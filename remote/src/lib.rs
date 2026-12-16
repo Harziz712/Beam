@@ -3,6 +3,9 @@
 //! - [`Desktop`] is a [`beam_node::Controller`]: it moves the mouse, clicks,
 //!   scrolls, types and presses keys for the phone (via `enigo`), and runs the
 //!   lock / sleep / shut-down buttons.
+//! - [`Screen`] is a [`beam_node::ScreenSource`]: it takes a picture of the main
+//!   screen with the mouse pointer drawn in, shrinks it to fit the phone, and
+//!   compresses it as a JPEG.
 //! - [`watch_clipboard`] notices when the PC's clipboard changes and hands the
 //!   text to the node, and [`ClipboardWriter`] puts text that came from the phone
 //!   on the PC's clipboard (so Ctrl+V and Win+V have it).
@@ -10,8 +13,8 @@
 //! `enigo` and the clipboard both want to stay on one thread, so each lives on
 //! its own worker thread and is fed through a channel.
 
-use beam_core::remote::{mods, Button, InputEvent, Key, Power, Press};
-use beam_node::Controller;
+use beam_core::remote::{mods, Button, InputEvent, Key, Power, Press, Shot};
+use beam_node::{Controller, ScreenSource};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::thread;
@@ -90,6 +93,12 @@ fn apply(e: &mut enigo::Enigo, ev: &InputEvent) -> Result<(), enigo::InputError>
     match ev {
         InputEvent::Ping | InputEvent::Power(_) => Ok(()),
         InputEvent::Move { dx, dy } => e.move_mouse(*dx as i32, *dy as i32, Coordinate::Rel),
+        InputEvent::MoveTo { x, y } => {
+            let (w, h) = e.main_display()?;
+            let px = (*x as i64 * (w as i64 - 1) / 65535) as i32;
+            let py = (*y as i64 * (h as i64 - 1) / 65535) as i32;
+            e.move_mouse(px, py, Coordinate::Abs)
+        }
         InputEvent::Button { button, press } => {
             let b = match button {
                 Button::Left => enigo::Button::Left,
@@ -186,6 +195,151 @@ fn power(p: Power) -> Result<(), String> {
     }
 }
 
+// ------------------------------------------------------------------- screen
+
+/// Pictures of this computer's main screen, for a phone to watch.
+pub struct Screen {
+    /// Draw a moving test picture instead (for tests and computers without a screen).
+    pattern: bool,
+    started: std::time::Instant,
+}
+
+impl Screen {
+    pub fn new() -> Screen {
+        Screen { pattern: false, started: std::time::Instant::now() }
+    }
+
+    /// A moving test picture instead of the real screen.
+    pub fn test_pattern() -> Screen {
+        Screen { pattern: true, started: std::time::Instant::now() }
+    }
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Screen::new()
+    }
+}
+
+impl ScreenSource for Screen {
+    fn capture(&self, max_width: u16) -> Result<Shot, String> {
+        let (bgra, w, h) = if self.pattern { pattern(self.started.elapsed()) } else { grab_screen()? };
+        Ok(encode(&bgra, w, h, max_width))
+    }
+}
+
+/// Shrink a BGRA picture to at most `max_width` wide (averaging the pixels each
+/// output pixel covers) and compress it.
+pub fn encode(bgra: &[u8], w: usize, h: usize, max_width: u16) -> Shot {
+    let tw = w.min(max_width.max(16) as usize).max(1);
+    let th = (h * tw / w.max(1)).max(1);
+    let mut rgb = vec![0u8; tw * th * 3];
+    for oy in 0..th {
+        let (y0, y1) = (oy * h / th, ((oy + 1) * h / th).max(oy * h / th + 1).min(h));
+        for ox in 0..tw {
+            let (x0, x1) = (ox * w / tw, ((ox + 1) * w / tw).max(ox * w / tw + 1).min(w));
+            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for y in y0..y1 {
+                let row = &bgra[(y * w + x0) * 4..(y * w + x1) * 4];
+                for px in row.chunks_exact(4) {
+                    b += px[0] as u32;
+                    g += px[1] as u32;
+                    r += px[2] as u32;
+                    n += 1;
+                }
+            }
+            let o = (oy * tw + ox) * 3;
+            rgb[o] = (r / n) as u8;
+            rgb[o + 1] = (g / n) as u8;
+            rgb[o + 2] = (b / n) as u8;
+        }
+    }
+    let mut jpeg = Vec::with_capacity(tw * th / 4);
+    let enc = jpeg_encoder::Encoder::new(&mut jpeg, 62);
+    enc.encode(&rgb, tw as u16, th as u16, jpeg_encoder::ColorType::Rgb).expect("JPEG into memory");
+    Shot { width: tw as u16, height: th as u16, jpeg }
+}
+
+/// A 1280×720 test picture with a bar that moves, so every frame differs.
+fn pattern(t: Duration) -> (Vec<u8>, usize, usize) {
+    let (w, h) = (1280usize, 720usize);
+    let mut px = vec![0u8; w * h * 4];
+    let bar = (t.as_millis() as usize / 8) % w;
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * w + x) * 4;
+            let on_bar = x >= bar && x < bar + 60;
+            px[o] = if on_bar { 32 } else { (y * 255 / h) as u8 };
+            px[o + 1] = if on_bar { 176 } else { 40 };
+            px[o + 2] = if on_bar { 255 } else { (x * 255 / w) as u8 };
+            px[o + 3] = 255;
+        }
+    }
+    (px, w, h)
+}
+
+#[cfg(windows)]
+fn grab_screen() -> Result<(Vec<u8>, usize, usize), String> {
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    // SAFETY: plain GDI calls on handles created and released here.
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN);
+        let h = GetSystemMetrics(SM_CYSCREEN);
+        if w <= 0 || h <= 0 {
+            return Err("No screen to share.".into());
+        }
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return Err("Couldn't read the screen.".into());
+        }
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp);
+        let copied = BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY) != 0;
+        // Draw the mouse pointer in, where it is.
+        let mut ci: CURSORINFO = zeroed();
+        ci.cbSize = size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) != 0 && ci.flags & CURSOR_SHOWING != 0 {
+            let mut ii: ICONINFO = zeroed();
+            if GetIconInfo(ci.hCursor, &mut ii) != 0 {
+                DrawIconEx(mem, ci.ptScreenPos.x - ii.xHotspot as i32, ci.ptScreenPos.y - ii.yHotspot as i32, ci.hCursor, 0, 0, 0, null_mut(), DI_NORMAL);
+                if !ii.hbmMask.is_null() {
+                    DeleteObject(ii.hbmMask);
+                }
+                if !ii.hbmColor.is_null() {
+                    DeleteObject(ii.hbmColor);
+                }
+            }
+        }
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h; // top-down rows
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let rows = GetDIBits(mem, bmp, 0, h as u32, buf.as_mut_ptr().cast(), &mut bi, DIB_RGB_COLORS);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        ReleaseDC(null_mut(), screen);
+        if !copied || rows == 0 {
+            // The sign-in screen and UAC prompts can't be read by apps.
+            return Err("Windows isn't letting Beam see the screen right now (a sign-in or admin prompt may be showing).".into());
+        }
+        Ok((buf, w as usize, h as usize))
+    }
+}
+
+#[cfg(not(windows))]
+fn grab_screen() -> Result<(Vec<u8>, usize, usize), String> {
+    Err("Screen sharing works on Windows for now.".into())
+}
+
 // ------------------------------------------------------------------ clipboard
 
 /// Puts text on this computer's clipboard (kept alive on its own thread, which
@@ -252,6 +406,23 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn screen_pictures_shrink_to_fit_and_are_jpegs() {
+        let s = Screen::test_pattern();
+        let shot = s.capture(640).unwrap();
+        assert_eq!((shot.width, shot.height), (640, 360));
+        assert_eq!(&shot.jpeg[..2], &[0xFF, 0xD8]);
+        assert!(shot.jpeg.len() < 60_000, "{} bytes", shot.jpeg.len());
+        // Never wider than the screen itself.
+        assert_eq!(s.capture(4000).unwrap().width, 1280);
+        thread::sleep(Duration::from_millis(30));
+        assert_ne!(s.capture(640).unwrap().jpeg, shot.jpeg, "the test picture moves");
+        // An odd size still averages cleanly.
+        let px = vec![200u8; 37 * 23 * 4];
+        let small = encode(&px, 37, 23, 16);
+        assert_eq!((small.width, small.height), (16, 9));
+    }
+
+    #[test]
     fn dry_run_logs_each_action() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
@@ -277,6 +448,17 @@ mod tests {
 mod desktop_tests {
     use super::*;
     use enigo::Mouse;
+
+    /// On Windows (CI runs it): a real picture of the screen.
+    #[test]
+    #[ignore]
+    fn captures_the_real_screen() {
+        let t = std::time::Instant::now();
+        let shot = Screen::new().capture(1280).unwrap();
+        println!("{}x{} in {} bytes, {:?}", shot.width, shot.height, shot.jpeg.len(), t.elapsed());
+        assert!(shot.width >= 640 && shot.height >= 360);
+        assert_eq!(&shot.jpeg[..2], &[0xFF, 0xD8]);
+    }
 
     #[test]
     #[ignore]

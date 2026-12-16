@@ -149,6 +149,16 @@ pub enum InputEvent {
     /// Press a key, with modifiers held. `ch` is the character for [`Key::Char`].
     Key { key: Key, mods: u8, ch: char },
     Power(Power),
+    /// Put the pointer at a point on the shared screen: 0..=65535 across and down.
+    MoveTo { x: u16, y: u16 },
+}
+
+/// One picture of the PC's screen (the pointer drawn in), as a JPEG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shot {
+    pub width: u16,
+    pub height: u16,
+    pub jpeg: Vec<u8>,
 }
 
 impl InputEvent {
@@ -185,6 +195,11 @@ impl InputEvent {
             InputEvent::Power(a) => {
                 p.push(6);
                 p.push(*a as u8);
+            }
+            InputEvent::MoveTo { x, y } => {
+                p.push(7);
+                p.extend_from_slice(&x.to_be_bytes());
+                p.extend_from_slice(&y.to_be_bytes());
             }
         }
     }
@@ -234,6 +249,7 @@ impl InputEvent {
                 };
                 (InputEvent::Power(a), 2)
             }
+            7 => (InputEvent::MoveTo { x: u16::from_be_bytes([get(1)?, get(2)?]), y: u16::from_be_bytes([get(3)?, get(4)?]) }, 5),
             t => return Err(bad(&format!("unknown input {t}"))),
         };
         if used != b.len() {
@@ -258,6 +274,7 @@ mod tests {
             InputEvent::Key { key: Key::Char, mods: mods::CTRL | mods::SHIFT, ch: 't' },
             InputEvent::Key { key: Key::VolumeUp, mods: 0, ch: '\0' },
             InputEvent::Power(Power::Lock),
+            InputEvent::MoveTo { x: 0, y: 65535 },
         ] {
             let mut b = Vec::new();
             ev.encode(&mut b);

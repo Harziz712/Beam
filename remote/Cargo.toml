@@ -10,3 +10,7 @@ beam-core = { path = "../core" }
 beam-node = { path = "../node" }
 enigo = "0.6"
 arboard = { version = "3", default-features = false }
+jpeg-encoder = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }

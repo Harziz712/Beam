@@ -12,7 +12,7 @@
 
 use crate::frame::{bad, read_msg, write_msg, FileMeta, Message};
 use crate::pairing::confirmation_words;
-use crate::remote::InputEvent;
+use crate::remote::{InputEvent, Shot};
 use crate::secure::{is_not_paired, BeamStream, Connect, Fingerprint, Tls};
 use crate::transfer::{self, Identity, OutgoingFile, Progress, ReceiveReport, SendReport};
 use std::io;
@@ -52,6 +52,20 @@ pub trait Host {
     }
     /// One remote-control action from the device allowed above.
     fn input(&mut self, _remote: &Remote, _event: &InputEvent) {}
+    /// A paired device wants to watch this screen. `Err` is the sentence it sees.
+    fn allow_screen(&mut self, _remote: &Remote) -> Result<(), String> {
+        Err("That device can't share its screen.".into())
+    }
+    /// One picture of the screen, at most `max_width` wide.
+    fn capture(&mut self, _remote: &Remote, _max_width: u16) -> Result<Shot, String> {
+        Err("That device can't share its screen.".into())
+    }
+    /// This device's user pressed Stop. Checked between frames.
+    fn screen_stopped(&mut self, _remote: &Remote) -> bool {
+        false
+    }
+    /// The watching ended, for whatever reason.
+    fn screen_ended(&mut self, _remote: &Remote) {}
 }
 
 /// What one [`serve`] call ended with.
@@ -70,6 +84,8 @@ pub enum Served {
     Clipboard(Remote),
     /// A remote-control session ended (or was refused, with the reason).
     RemoteEnded(Remote, Option<String>),
+    /// Screen sharing ended (or was refused, with the reason).
+    ScreenEnded(Remote, Option<String>),
 }
 
 /// Serve one accepted TCP connection to the end.
@@ -160,7 +176,21 @@ pub fn serve(tls: &Tls, tcp: TcpStream, me: &Identity, inbox: &Path, host: &mut 
                 }
             }
         }
-        other => Err(bad(&format!("expected PairRequest, Offer, GrabRequest, Clipboard or RemoteOpen, got {other:?}"))),
+        Message::ScreenOpen { max_width } => {
+            if !tls.trust().is_trusted(&remote.key) {
+                let _ = write_msg(&mut s, &Message::RemoteReady { ok: false, reason: "not paired".into() });
+                return Err(denied(&format!("{} asked to see the screen without pairing first", remote.name)));
+            }
+            if let Err(reason) = host.allow_screen(&remote) {
+                write_msg(&mut s, &Message::RemoteReady { ok: false, reason: reason.clone() })?;
+                return Ok(Served::ScreenEnded(remote.clone(), Some(reason)));
+            }
+            write_msg(&mut s, &Message::RemoteReady { ok: true, reason: String::new() })?;
+            let why = stream_screen(&mut s, host, &remote, max_width.clamp(160, 3840));
+            host.screen_ended(&remote);
+            Ok(Served::ScreenEnded(remote.clone(), why))
+        }
+        other => Err(bad(&format!("expected PairRequest, Offer, GrabRequest, Clipboard, RemoteOpen or ScreenOpen, got {other:?}"))),
     })();
     s.close();
     result
@@ -228,6 +258,96 @@ impl RemoteLink {
     }
     pub fn close(mut self) {
         self.s.close();
+    }
+}
+
+/// Send screen pictures until the watcher leaves or this side stops. A picture is
+/// only sent when the screen changed (or every 2 s, so a gone watcher is noticed),
+/// at most ~15 a second, and never before the last one was shown.
+fn stream_screen(s: &mut BeamStream, host: &mut dyn Host, remote: &Remote, max_width: u16) -> Option<String> {
+    use std::time::{Duration, Instant};
+    let _ = s.tcp().set_read_timeout(Some(Duration::from_secs(15)));
+    let mut last: Option<[u8; 32]> = None;
+    let mut sent = Instant::now() - Duration::from_secs(10);
+    loop {
+        if host.screen_stopped(remote) {
+            let _ = write_msg(s, &Message::RemoteReady { ok: false, reason: "stopped".into() });
+            return Some("stopped".into());
+        }
+        let started = Instant::now();
+        let shot = match host.capture(remote, max_width) {
+            Ok(shot) => shot,
+            Err(e) => {
+                let _ = write_msg(s, &Message::RemoteReady { ok: false, reason: e.clone() });
+                return Some(e);
+            }
+        };
+        let digest = crate::sha256::sha256(&shot.jpeg);
+        if last == Some(digest) && sent.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(90));
+            continue;
+        }
+        if write_msg(s, &Message::ScreenFrame { width: shot.width, height: shot.height, jpeg: shot.jpeg }).is_err() {
+            return None;
+        }
+        match read_msg(s) {
+            Ok(Message::ScreenAck) => {}
+            _ => return None,
+        }
+        last = Some(digest);
+        sent = Instant::now();
+        let spent = started.elapsed();
+        if spent < Duration::from_millis(66) {
+            std::thread::sleep(Duration::from_millis(66) - spent);
+        }
+    }
+}
+
+/// Watching another device's screen: call [`ScreenLink::next_shot`] for each picture.
+pub struct ScreenLink {
+    s: BeamStream,
+    pub remote: Remote,
+}
+
+impl ScreenLink {
+    /// The next picture. Acknowledge it with [`ScreenLink::shown`] once drawn.
+    /// `Err` with kind `ConnectionAborted` carries the other side's reason for stopping.
+    pub fn next_shot(&mut self) -> io::Result<Shot> {
+        match read_msg(&mut self.s)? {
+            Message::ScreenFrame { width, height, jpeg } => Ok(Shot { width, height, jpeg }),
+            Message::RemoteReady { ok: false, reason } => Err(io::Error::new(io::ErrorKind::ConnectionAborted, reason)),
+            other => Err(bad(&format!("expected ScreenFrame, got {other:?}"))),
+        }
+    }
+    pub fn shown(&mut self) -> io::Result<()> {
+        write_msg(&mut self.s, &Message::ScreenAck)
+    }
+    pub fn close(mut self) {
+        self.s.close();
+    }
+}
+
+/// Ask a paired device to share its screen, pictures at most `max_width` wide.
+pub fn open_screen(tls: &Tls, tcp: TcpStream, me: &Identity, max_width: u16) -> io::Result<ScreenLink> {
+    let (mut s, remote) = open(tls, tls.connect(tcp, Connect::Paired), me).map_err(not_paired)?;
+    let answer = write_msg(&mut s, &Message::ScreenOpen { max_width }).and_then(|_| read_msg(&mut s));
+    match answer {
+        Ok(Message::RemoteReady { ok: true, .. }) => {
+            let _ = s.tcp().set_read_timeout(Some(std::time::Duration::from_secs(15)));
+            Ok(ScreenLink { s, remote })
+        }
+        Ok(Message::RemoteReady { ok: false, reason }) => {
+            s.close();
+            Err(denied(&reason))
+        }
+        Ok(other) => {
+            s.close();
+            Err(bad(&format!("expected RemoteReady, got {other:?}")))
+        }
+        Err(e) => {
+            s.close();
+            Err(e)
+        }
     }
 }
 
@@ -670,6 +790,60 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("off on this PC"));
         let _ = h.join();
+    }
+
+    /// Shares a screen: a different picture each time, until `stop_after` frames.
+    struct Screen {
+        n: u16,
+        stop_after: u16,
+        ended: bool,
+    }
+    impl Host for Screen {
+        fn confirm_pairing(&mut self, _: &Remote, _: [&'static str; 4]) -> bool {
+            false
+        }
+        fn accept_offer(&mut self, _: &Remote, _: &[FileMeta]) -> bool {
+            false
+        }
+        fn allow_screen(&mut self, _: &Remote) -> Result<(), String> {
+            Ok(())
+        }
+        fn capture(&mut self, _: &Remote, max_width: u16) -> Result<Shot, String> {
+            self.n += 1;
+            Ok(Shot { width: max_width, height: 9, jpeg: vec![0xFF, 0xD8, self.n as u8] })
+        }
+        fn screen_stopped(&mut self, _: &Remote) -> bool {
+            self.n >= self.stop_after
+        }
+        fn screen_ended(&mut self, _: &Remote) {
+            self.ended = true;
+        }
+    }
+
+    #[test]
+    fn screen_pictures_flow_until_the_pc_stops() {
+        let (phone, pc) = (device("Phone"), device("PC"));
+        trust_each_other(&phone, &pc);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut host = Screen { n: 0, stop_after: 3, ended: false };
+            let r = serve(&pc.tls, tcp, &pc.me, &tmpdir("inbox"), &mut host);
+            (r, host.ended)
+        });
+        let mut link = open_screen(&phone.tls, connect(port), &phone.me, 640).unwrap();
+        for i in 1..=3u8 {
+            let shot = link.next_shot().unwrap();
+            assert_eq!((shot.width, shot.jpeg[2]), (640, i));
+            link.shown().unwrap();
+        }
+        let end = link.next_shot().err().unwrap();
+        assert_eq!(end.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(end.to_string(), "stopped");
+        let (r, ended) = h.join().unwrap();
+        assert!(matches!(r.unwrap(), Served::ScreenEnded(_, Some(_))));
+        assert!(ended);
     }
 
     #[test]

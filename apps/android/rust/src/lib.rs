@@ -7,7 +7,8 @@
 //!
 //! Calls back into Kotlin go through the `BeamListener` passed to `start`:
 //! `onEvent(name, json)`, `onAttention()`, `onFileReceived(path, grabbed): String`,
-//! and `onClipboard(text)` (a paired PC shared its clipboard).
+//! `onClipboard(text)` (a paired PC shared its clipboard), and
+//! `onScreenFrame(jpeg, width, height)` (a picture of the PC screen being watched).
 //!
 //! Remote control of the PC goes through `remoteConnect` / `remoteInput` /
 //! `remoteDisconnect`; its progress arrives as `remote` events.
@@ -84,6 +85,22 @@ impl Ui for KotlinUi {
             Ok(s)
         })
         .unwrap_or(fallback)
+    }
+
+    /// Decoding happens in Kotlin on this thread, so the next picture is only
+    /// asked for once this one is ready to draw.
+    fn screen_frame(&self, shot: &beam_core::remote::Shot) {
+        self.with_env(|env| {
+            let bytes = env.byte_array_from_slice(&shot.jpeg)?;
+            env.call_method(
+                &self.listener,
+                "onScreenFrame",
+                "([BII)V",
+                &[JValue::Object(&bytes), JValue::Int(shot.width as i32), JValue::Int(shot.height as i32)],
+            )?;
+            env.delete_local_ref(bytes)?;
+            Ok(())
+        });
     }
 
     fn clipboard(&self, text: &str) {
@@ -315,6 +332,7 @@ pub extern "system" fn Java_app_beam_android_BeamCore_remoteDisconnect<'l>(_env:
 /// | 4    | type    |                           |                            | text |
 /// | 5    | key     | key name, see below       | modifier bits (1 Ctrl, 2 Alt, 4 Shift, 8 Win) | key name, then the character for "char" |
 /// | 6    | power   | 1 lock, 2 sleep, 3 shut down |                         |      |
+/// | 7    | point   | x, 0..=65535 across the shared screen | y, 0..=65535 down |  |
 ///
 /// For keys, `text` is "enter", "volume_up", … or "char:c" for a letter with modifiers.
 #[no_mangle]
@@ -353,6 +371,7 @@ pub extern "system" fn Java_app_beam_android_BeamCore_remoteInput<'l>(
             };
             Key::from_name(&name).map(|key| InputEvent::Key { key, mods: (b & 0xff) as u8, ch })
         }
+        7 => Some(InputEvent::MoveTo { x: a.clamp(0, 65535) as u16, y: b.clamp(0, 65535) as u16 }),
         6 => match a {
             1 => Some(InputEvent::Power(Power::Lock)),
             2 => Some(InputEvent::Power(Power::Sleep)),
@@ -363,4 +382,18 @@ pub extern "system" fn Java_app_beam_android_BeamCore_remoteInput<'l>(
     };
     let sent = ev.and_then(|ev| guard(|| Ok(node()?.remote_input(ev))).ok()).unwrap_or(false);
     if sent { JNI_TRUE } else { JNI_FALSE }
+}
+
+/// `screenConnect(id, maxWidth): String?`. Pictures arrive at `onScreenFrame`;
+/// progress as `screen` events.
+#[no_mangle]
+pub extern "system" fn Java_app_beam_android_BeamCore_screenConnect<'l>(mut env: JNIEnv<'l>, _this: JObject<'l>, id: JString<'l>, max_width: jint) -> jstring {
+    let id = string(&mut env, &id).unwrap_or_default();
+    let r = guard(|| node()?.screen_connect(&id, max_width.clamp(320, 2560) as u16));
+    result(&mut env, r)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_beam_android_BeamCore_screenDisconnect<'l>(_env: JNIEnv<'l>, _this: JObject<'l>) {
+    let _ = guard(|| node().map(|n| n.screen_disconnect()));
 }

@@ -58,6 +58,13 @@ pub enum Message {
     Input { event: InputEvent },
     /// Generic "done" for one-shot requests such as `Clipboard`.
     Done,
+    /// "Show me your screen, at most this wide." Only from a paired device; answered
+    /// with `RemoteReady`, then `ScreenFrame`s, each acknowledged with `ScreenAck`.
+    /// A later `RemoteReady { ok: false }` ends it, with the reason.
+    ScreenOpen { max_width: u16 },
+    ScreenFrame { width: u16, height: u16, jpeg: Vec<u8> },
+    /// "Shown; send the next." Keeps a slow network from piling frames up.
+    ScreenAck,
 }
 
 impl Message {
@@ -81,6 +88,9 @@ impl Message {
             Message::RemoteReady { .. } => 16,
             Message::Input { .. } => 17,
             Message::Done => 18,
+            Message::ScreenOpen { .. } => 19,
+            Message::ScreenFrame { .. } => 20,
+            Message::ScreenAck => 21,
         }
     }
 
@@ -134,7 +144,13 @@ impl Message {
                 p.extend_from_slice(&speed.to_be_bytes());
             }
             Message::GrabFailed { reason } => put_str(&mut p, reason),
-            Message::RemoteOpen | Message::Done => {}
+            Message::RemoteOpen | Message::Done | Message::ScreenAck => {}
+            Message::ScreenOpen { max_width } => p.extend_from_slice(&max_width.to_be_bytes()),
+            Message::ScreenFrame { width, height, jpeg } => {
+                p.extend_from_slice(&width.to_be_bytes());
+                p.extend_from_slice(&height.to_be_bytes());
+                put_bytes(&mut p, jpeg);
+            }
             Message::RemoteReady { ok, reason } => {
                 p.push(*ok as u8);
                 put_str(&mut p, reason);
@@ -189,6 +205,9 @@ impl Message {
                 Message::Input { event }
             }
             18 => Message::Done,
+            19 => Message::ScreenOpen { max_width: r.u16()? },
+            20 => Message::ScreenFrame { width: r.u16()?, height: r.u16()?, jpeg: r.bytes()?.to_vec() },
+            21 => Message::ScreenAck,
             t => return Err(bad(&format!("unknown message type {t}"))),
         };
         if r.pos != payload.len() {
@@ -308,6 +327,9 @@ mod tests {
         roundtrip(Message::RemoteReady { ok: false, reason: "Not allowed".into() });
         roundtrip(Message::Input { event: InputEvent::Move { dx: 3, dy: -4 } });
         roundtrip(Message::Done);
+        roundtrip(Message::ScreenOpen { max_width: 1280 });
+        roundtrip(Message::ScreenFrame { width: 1280, height: 720, jpeg: vec![0xFF, 0xD8, 1, 2, 3] });
+        roundtrip(Message::ScreenAck);
     }
 
     #[test]

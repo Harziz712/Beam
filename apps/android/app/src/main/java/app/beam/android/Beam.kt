@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONArray
+import androidx.compose.ui.graphics.asImageBitmap
 import org.json.JSONObject
 import java.io.File
 
@@ -76,6 +77,11 @@ object Beam : BeamListener {
     val transfer = MutableStateFlow<Transfer?>(null)
     val messages = MutableSharedFlow<Finished>(extraBufferCapacity = 16)
     val remote = MutableStateFlow(RemoteLink())
+    /** Watching the PC's screen: state like [remote], and the latest picture. */
+    val screen = MutableStateFlow(RemoteLink())
+    val screenFrame = MutableStateFlow<androidx.compose.ui.graphics.ImageBitmap?>(null)
+    /** Pictures shown since watching started (the emulator test reads it). */
+    @Volatile var framesShown = 0
     /** The last text this app put on, or sent from, the clipboard; not sent again. */
     @Volatile var lastClipText: String? = null
 
@@ -176,6 +182,10 @@ object Beam : BeamListener {
                     val o = JSONObject(json)
                     remote.value = RemoteLink(o.getString("state"), o.optString("peer"), if (o.isNull("message")) null else o.optString("message"))
                 }
+                "screen" -> {
+                    val o = JSONObject(json)
+                    screen.value = RemoteLink(o.getString("state"), o.optString("peer"), if (o.isNull("message")) null else o.optString("message"))
+                }
                 "clip" -> {
                     val o = JSONObject(json)
                     if (o.optString("direction") == "out") lastClipText = o.optString("text")
@@ -241,6 +251,13 @@ object Beam : BeamListener {
         } catch (_: Exception) {
             path // Leave it in the app's own folder rather than lose it.
         }
+    }
+
+    /** Decode here, on the engine's thread, so the PC sends the next picture only when this one is ready. */
+    override fun onScreenFrame(jpeg: ByteArray, width: Int, height: Int) {
+        val bmp = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return
+        screenFrame.value = bmp.asImageBitmap()
+        framesShown++
     }
 
     /** Text copied on the PC. Writing the clipboard is allowed from the background. */

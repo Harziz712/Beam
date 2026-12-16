@@ -31,6 +31,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Screen sharing takes a real picture of the Windows screen
+        run: cargo test -p beam-remote -- --ignored captures_the_real_screen --nocapture
       - name: Build the Windows app (release)
         shell: pwsh
         run: |
