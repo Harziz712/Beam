@@ -34,6 +34,7 @@ pub struct CallMe {
 pub enum Platform {
     Android,
     Windows,
+    Mac,
     Other,
 }
 
@@ -64,6 +65,7 @@ impl Announce {
         p.push(match self.platform {
             Platform::Android => 1,
             Platform::Windows => 2,
+            Platform::Mac => 3,
             Platform::Other => 0,
         });
         p.push(if self.reply { FLAG_REPLY } else { 0 } | if self.call.is_some() { FLAG_CALL } else { 0 });
@@ -96,6 +98,7 @@ impl Announce {
         let platform = match rest[2] {
             1 => Platform::Android,
             2 => Platform::Windows,
+            3 => Platform::Mac,
             _ => Platform::Other,
         };
         pos += 3;

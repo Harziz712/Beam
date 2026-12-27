@@ -138,6 +138,22 @@
       <div class="g-title" id="remote-title">Ready for your phone</div>
       <div class="muted small" id="remote-sub">Open Beam on your phone and tap Remote.</div>
     </div>
+    <!-- Mac: macOS asks once for each of these; Beam can't work around them. -->
+    <div class="card mac-perms" id="mac-perms" hidden>
+      <div class="strong">Two Mac settings first</div>
+      <div class="muted small">macOS asks you to allow these once. After switching them on, quit Beam (menu bar icon › Quit) and open it again.</div>
+      <div class="perm" id="perm-control">
+        <span class="perm-dot" aria-hidden="true"></span>
+        <div class="text"><b>Accessibility</b><span>so your phone can move the mouse and type</span></div>
+        <button class="secondary" type="button" data-perm="control">Open settings</button>
+      </div>
+      <div class="perm" id="perm-screen">
+        <span class="perm-dot" aria-hidden="true"></span>
+        <div class="text"><b>Screen Recording</b><span>so your phone can see this screen</span></div>
+        <button class="secondary" type="button" data-perm="screen">Open settings</button>
+      </div>
+    </div>
+
     <div class="card setting">
       <div class="text">
         <div class="strong">Let paired phones control this PC</div>
@@ -156,7 +172,7 @@
         <div><b>Power</b><span>Lock, sleep or shut down this PC</span></div>
         <div><b>Shortcuts</b><span>Copy, paste, Alt+Tab, show desktop</span></div>
       </div>
-      <p class="muted small">Windows doesn't let other apps type into windows that run as administrator, so those ignore the remote.</p>
+      <p class="muted small only-windows">Windows doesn't let other apps type into windows that run as administrator, so those ignore the remote.</p>
     </section>
   </main>
 

@@ -55,6 +55,21 @@ On the phone, open **Remote** from the home screen. The first time, the PC asks 
 
 Turn it off any time on the PC's **Remote** page. Windows doesn't let other apps type into windows running as administrator.
 
+## Status: save WhatsApp statuses
+
+On the phone, open **Status** from the home screen. The first time, tap **Allow access**: Android opens WhatsApp's hidden status folder; tap **Use this folder**, then **Allow**. (Since Android 11 apps can't read WhatsApp's folders without this one-time permission.) Then every status you've watched shows up: photos and videos, from WhatsApp and WhatsApp Business.
+
+- Tap one to view it (swipe between them, videos play on their own). **Save** puts it in the Gallery under *Pictures/Beam Status* or *Movies/Beam Status*; **Repost** opens WhatsApp with it; **Share** sends it anywhere; the computer button Beams it to your PC or Mac.
+- Hold a status to pick several, then **Save** them together. **Saved** lists everything you've kept (statuses vanish from WhatsApp after 24 hours).
+
+## Beam on a Mac
+
+Beam runs on macOS 11 or later, on Apple Silicon and Intel Macs, with the same hub, radar, Transfer, Remote and Grab. Download **beam-macos-app** from a CI run, unzip, and move **Beam.app** to Applications.
+
+- **First open:** the app isn't signed with an Apple developer account yet, so macOS says it can't check it. Right-click **Beam.app** › **Open** › **Open** (or System Settings › Privacy & Security › **Open Anyway**). Only the first time.
+- **Local network:** macOS asks whether Beam may find devices on your network: click **Allow**.
+- **Remote control and screen:** on Beam's Remote page, the two buttons open System Settings at **Accessibility** (so the phone can move the mouse and type) and **Screen & System Audio Recording** (so it can see the screen). Switch Beam on in both, then quit and reopen Beam.
+
 ## Shared clipboard
 
 While the phone and PC are connected, text copied on the PC is on the phone's clipboard straight away (paste it, or find it in your keyboard's clipboard). Android only lets the app on screen read the clipboard, so text copied on the phone goes to the PC when you open Beam, or straight away if you use **Send clipboard** (in Beam, in its notification, or as a Quick Settings tile), or select text in any app and pick **Beam to PC**. Sharing any text to Beam does the same. Switch it off under **Shared clipboard** on either home screen.

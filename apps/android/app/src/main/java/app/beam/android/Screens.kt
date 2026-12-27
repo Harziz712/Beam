@@ -114,7 +114,7 @@ fun BeamApp(activity: MainActivity) {
         val scope = rememberCoroutineScope()
         val context = LocalContext.current
         var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
-        // hub | radar | transfer | remote | grab
+        // hub | radar | transfer | remote | grab | status
         var screen by rememberSaveable { mutableStateOf("hub") }
         val sharedLink by activity.sharedLink
         LaunchedEffect(sharedLink) { if (sharedLink != null) screen = "grab" }
@@ -147,6 +147,7 @@ fun BeamApp(activity: MainActivity) {
                 ) { s ->
                     when (s) {
                         "radar" -> RadarScreen(state, onBack = { screen = "hub" }, say = ::say)
+                        "status" -> StatusScreen(state, onBack = { screen = "hub" }, say = ::say)
                         "remote" -> RemoteScreen(state, activity, onBack = { screen = "hub" }, onRadar = { screen = "radar" })
                         "grab" -> GrabScreen(
                             laptop = state.paired.firstOrNull { it.nearby } ?: state.paired.firstOrNull { it.address != null },

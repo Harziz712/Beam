@@ -91,11 +91,13 @@ fun HubScreen(state: BeamState, onOpen: (String) -> Unit, say: (String?) -> Unit
             Tile("transfer", "Transfer", "Photos and files, no data used", R.drawable.ic_transfer),
             Tile("remote", "Remote", if (state.connected != null) "Control ${state.connected!!.name}" else "Your phone drives your PC", R.drawable.ic_remote),
             Tile("grab", "Grab", "Save videos from links", R.drawable.ic_tab_grab),
+            Tile("status", "Status", "Save WhatsApp statuses", R.drawable.ic_status),
             Tile("", "More soon", "Notifications, SMS, OTPs", R.drawable.ic_plus),
         )
         tiles.chunked(2).forEachIndexed { row, pair ->
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 pair.forEachIndexed { col, t -> AppTile(t, index = row * 2 + col, modifier = Modifier.weight(1f)) { onOpen(t.key) } }
+                if (pair.size == 1) Spacer(Modifier.weight(1f))
             }
         }
         ClipCard(state, onSend = { say(Beam.sendClipboard(context, explicit = true)) }, onToggle = { BeamCore.setSetting("clip_sync", it) })

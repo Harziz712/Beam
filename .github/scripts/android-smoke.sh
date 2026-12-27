@@ -48,6 +48,21 @@ PY
   adb shell input tap $(cut -d' ' -f1,2 /tmp/xy)
 }
 
+tap_ci() {  # tap the element whose text matches $1 ignoring case (system screens vary)
+  python3 - "$1" <<'PY' > /tmp/xy || return 1
+import re,sys,html
+x=open('/tmp/ui.xml',encoding='utf-8').read()
+for m in re.finditer(r'<node [^>]*>', x):
+    n=m.group(0)
+    t=re.search(r' text="([^"]*)"', n)
+    if t and html.unescape(t.group(1)).strip().lower()==sys.argv[1].lower():
+        a,b,c,d=map(int,re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',n).groups())
+        print((a+c)//2,(b+d)//2); sys.exit(0)
+sys.exit(1)
+PY
+  adb shell input tap $(cat /tmp/xy)
+}
+
 tap() {  # tap the element whose text is exactly $1
   python3 - "$1" <<'PY' > /tmp/xy || return 1
 import re,sys
@@ -164,7 +179,7 @@ for try in 1 2 3 4 5 6; do
   sleep 5
 done
 shot 01-hub
-for t in Transfer Remote Grab "Shared clipboard"; do grep -q "text=\"$t\"" /tmp/ui.xml || fail "hub is missing $t"; done
+for t in Transfer Remote Grab; do grep -q "text=\"$t\"" /tmp/ui.xml || fail "hub is missing $t"; done
 
 # Open the radar and wait for the PC to appear on it.
 tap_desc "Find devices" || fail "no radar button"
@@ -328,6 +343,52 @@ wait_for "From the PC 7" 12 || { screen "hub with clipboard"; fail "PC → phone
 screen "hub with clipboard"
 shot 09-clipboard
 echo "CLIPBOARD OK: both ways"
+
+# ---------------------------------------------------------------- WhatsApp Status saver
+STATUS=/sdcard/Android/media/com.whatsapp/WhatsApp/Media/.Statuses
+adb shell mkdir -p "$STATUS"
+adb push .github/testdata/status.jpg "$STATUS/IMG-20261227-WA0001.jpg" >/dev/null
+adb push .github/testdata/status.mp4 "$STATUS/VID-20261227-WA0002.mp4" >/dev/null
+adb shell touch "$STATUS/.nomedia"
+adb shell am start -n $PKG/.MainActivity >/dev/null   # back to Beam's home screen
+sleep 2
+screen "hub for status"
+swipe_down; swipe_down
+wait_for 'text="Status"' 10 || fail "no Status tile"
+tap "Status" || fail "can't tap Status"
+wait_for "Allow access" 10 || fail "Status intro not shown"
+shot 10-status-intro
+tap "Allow access" || fail "no Allow access button"
+# Android's folder picker: "Use this folder", then "Allow".
+sleep 4
+for try in 1 2 3 4 5 6; do
+  screen "folder picker"
+  tap_ci "Use this folder" && break
+  sleep 2
+done
+sleep 2
+screen "allow dialog"
+tap_ci "Allow" || fail "no Allow in the folder permission dialog"
+wait_for 'Photo status IMG-20261227-WA0001.jpg' 20 || { screen "no statuses"; fail "statuses not listed"; }
+grep -q 'Video status VID-20261227-WA0002.mp4' /tmp/ui.xml || fail "video status not listed"
+grep -q '\.nomedia' /tmp/ui.xml && fail ".nomedia shown as a status"
+sleep 2
+shot 11-status-grid
+echo "STATUS OK: WhatsApp statuses listed after one-time folder access"
+tap_desc "Photo status IMG-20261227-WA0001.jpg" || fail "can't open the status"
+sleep 2
+screen "status viewer"
+shot 12-status-viewer
+tap_desc "Save" || fail "no Save"
+sleep 3
+SIZE=$(adb shell "stat -c %s '/sdcard/Pictures/Beam Status/IMG-20261227-WA0001.jpg'" | tr -d '\r')
+[ "$SIZE" = "$(stat -c %s .github/testdata/status.jpg)" ] || { adb shell ls -l "/sdcard/Pictures/Beam Status/"; fail "saved status not in Pictures/Beam Status (size '$SIZE')"; }
+echo "STATUS SAVED OK: copied into Pictures/Beam Status"
+tap_desc "To Test" || fail "no send-to-PC button in the viewer"
+for i in $(seq 1 15); do grep -q "IMG-20261227-WA0001.jpg" /tmp/pc.log && break; sleep 1; done
+grep -q "IMG-20261227-WA0001.jpg" /tmp/pc.log || { cat /tmp/pc.log; fail "status didn't reach the PC"; }
+cmp /tmp/pc-inbox/IMG-20261227-WA0001.jpg .github/testdata/status.jpg || fail "status on the PC differs"
+echo "STATUS TO PC OK: identical"
 
 adb shell pidof $PKG >/dev/null || fail "app died"
 dump_shots

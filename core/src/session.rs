@@ -671,6 +671,10 @@ mod tests {
         let h = thread::spawn(move || {
             let (client, _) = listener.accept().unwrap();
             let server = connect(port);
+            // Never hang the test if one side doesn't hang up.
+            for sock in [&client, &server] {
+                sock.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            }
             let (mut c2, mut s2) = (client.try_clone().unwrap(), server.try_clone().unwrap());
             let back = thread::spawn(move || {
                 let _ = io::copy(&mut s2, &mut c2);

@@ -184,7 +184,17 @@ fn power(p: Power) -> Result<(), String> {
         };
         std::process::Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).spawn().map(|_| ()).map_err(|e| e.to_string())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let (exe, args): (&str, &[&str]) = match p {
+            // Ctrl+Cmd+Q, the Lock Screen shortcut (Beam already has Accessibility).
+            Power::Lock => ("osascript", &["-e", "tell application \"System Events\" to keystroke \"q\" using {control down, command down}"]),
+            Power::Sleep => ("pmset", &["sleepnow"]),
+            Power::ShutDown => ("osascript", &["-e", "tell application \"System Events\" to shut down"]),
+        };
+        std::process::Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let (exe, args): (&str, &[&str]) = match p {
             Power::Lock => ("loginctl", &["lock-session"]),
@@ -335,9 +345,157 @@ fn grab_screen() -> Result<(Vec<u8>, usize, usize), String> {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS: the main display via xcap (needs Screen Recording permission). macOS
+/// leaves the pointer out of screenshots, so it is drawn in here.
+#[cfg(target_os = "macos")]
 fn grab_screen() -> Result<(Vec<u8>, usize, usize), String> {
-    Err("Screen sharing works on Windows for now.".into())
+    if !mac::screen_ok() {
+        mac::request_screen();
+        return Err("Allow Beam to record the screen: System Settings › Privacy & Security › Screen & System Audio Recording, then reopen Beam.".into());
+    }
+    let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
+    let main = monitors
+        .iter()
+        .find(|m| m.is_primary().unwrap_or(false))
+        .or(monitors.first())
+        .ok_or("No screen to share.")?;
+    let img = main.capture_image().map_err(|e| format!("Couldn't read the screen: {e}"))?;
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let mut px = img.into_raw();
+    // RGBA → BGRA, the order `encode` reads.
+    for p in px.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    if let Some((x, y)) = mac::pointer_on_main(w, h) {
+        draw_pointer(&mut px, w, h, x, y, (w as f64 / mac::main_points_wide().max(1.0)).max(1.0));
+    }
+    Ok((px, w, h))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn grab_screen() -> Result<(Vec<u8>, usize, usize), String> {
+    Err("Screen sharing works on Windows and Mac.".into())
+}
+
+/// The classic arrow pointer, drawn at (x, y) into a BGRA picture, `scale`× size.
+#[allow(dead_code)]
+fn draw_pointer(px: &mut [u8], w: usize, h: usize, x: f64, y: f64, scale: f64) {
+    // '#' outline, 'o' fill.
+    const ARROW: [&str; 17] = [
+        "#", "##", "#o#", "#oo#", "#ooo#", "#oooo#", "#ooooo#", "#oooooo#", "#ooooooo#", "#oooooooo#", "#ooooo#####", "#oo#oo#", "#o# #oo#",
+        "##  #oo#", "#    #oo#", "      #oo#", "       ##",
+    ];
+    let s = scale.max(1.0);
+    for (row, line) in ARROW.iter().enumerate() {
+        for (col, c) in line.chars().enumerate() {
+            let color = match c {
+                '#' => [0u8, 0, 0],
+                'o' => [255u8, 255, 255],
+                _ => continue,
+            };
+            let (x0, y0) = ((x + col as f64 * s) as isize, (y + row as f64 * s) as isize);
+            for dy in 0..s.ceil() as isize {
+                for dx in 0..s.ceil() as isize {
+                    let (px_x, px_y) = (x0 + dx, y0 + dy);
+                    if px_x < 0 || px_y < 0 || px_x as usize >= w || px_y as usize >= h {
+                        continue;
+                    }
+                    let o = (px_y as usize * w + px_x as usize) * 4;
+                    px[o] = color[2];
+                    px[o + 1] = color[1];
+                    px[o + 2] = color[0];
+                }
+            }
+        }
+    }
+}
+
+/// macOS permissions and pointer position (CoreGraphics / ApplicationServices).
+#[cfg(target_os = "macos")]
+pub mod mac {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+        fn CGEventCreate(source: *const c_void) -> *mut c_void;
+        fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    /// May Beam move the mouse and type (Accessibility)?
+    pub fn accessibility_ok() -> bool {
+        // SAFETY: no arguments; reads the process's trust state.
+        unsafe { AXIsProcessTrusted() }
+    }
+
+    /// May Beam take pictures of the screen (Screen Recording)?
+    pub fn screen_ok() -> bool {
+        // SAFETY: no arguments.
+        unsafe { CGPreflightScreenCaptureAccess() }
+    }
+
+    /// Shows macOS's own prompt (once) and lists Beam under Screen Recording.
+    pub fn request_screen() {
+        // SAFETY: no arguments.
+        unsafe {
+            CGRequestScreenCaptureAccess();
+        }
+    }
+
+    pub fn main_points_wide() -> f64 {
+        // SAFETY: plain value calls.
+        unsafe { CGDisplayBounds(CGMainDisplayID()).size.width }
+    }
+
+    /// The pointer's position in the main display's picture (w × h pixels), if it's on it.
+    pub fn pointer_on_main(w: usize, h: usize) -> Option<(f64, f64)> {
+        // SAFETY: the event is created and released here.
+        unsafe {
+            let ev = CGEventCreate(std::ptr::null());
+            if ev.is_null() {
+                return None;
+            }
+            let p = CGEventGetLocation(ev);
+            CFRelease(ev);
+            let b = CGDisplayBounds(CGMainDisplayID());
+            if b.size.width <= 0.0 || p.x < b.origin.x || p.y < b.origin.y || p.x >= b.origin.x + b.size.width || p.y >= b.origin.y + b.size.height {
+                return None;
+            }
+            let sx = w as f64 / b.size.width;
+            let sy = h as f64 / b.size.height;
+            Some(((p.x - b.origin.x) * sx, (p.y - b.origin.y) * sy))
+        }
+    }
 }
 
 // ------------------------------------------------------------------ clipboard
@@ -420,6 +578,16 @@ mod tests {
         let px = vec![200u8; 37 * 23 * 4];
         let small = encode(&px, 37, 23, 16);
         assert_eq!((small.width, small.height), (16, 9));
+    }
+
+    #[test]
+    fn the_pointer_is_drawn_and_clipped_at_the_edges() {
+        let (w, h) = (40usize, 30usize);
+        let mut px = vec![100u8; w * h * 4];
+        draw_pointer(&mut px, w, h, 2.0, 2.0, 1.0);
+        assert_eq!(&px[(2 * w + 2) * 4..(2 * w + 2) * 4 + 3], &[0, 0, 0], "outline at the tip");
+        assert_eq!(&px[(4 * w + 3) * 4..(4 * w + 3) * 4 + 3], &[255, 255, 255], "white inside");
+        draw_pointer(&mut px, w, h, 35.0, 25.0, 2.0); // runs off the edge without panicking
     }
 
     #[test]
