@@ -411,6 +411,10 @@ impl BeamStream {
 
     /// Send TLS close_notify and shut the socket.
     pub fn close(&mut self) {
+        // Say goodbye, but never wait long for the other side's (macOS can keep a
+        // half-closed socket waiting forever).
+        let _ = self.tcp().set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let _ = self.tcp().set_write_timeout(Some(std::time::Duration::from_secs(2)));
         match self {
             BeamStream::Client(s) => {
                 s.conn.send_close_notify();
