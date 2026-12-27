@@ -348,7 +348,10 @@ impl Tls {
         tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let mut conn = ServerConnection::new(self.server.clone()).map_err(tls)?;
         while conn.is_handshaking() {
-            conn.complete_io(&mut tcp)?;
+            if let Err(e) = conn.complete_io(&mut tcp) {
+                refuse_gently(&mut conn, &mut tcp);
+                return Err(e);
+            }
         }
         let fp = peer_fingerprint(conn.peer_certificates())?;
         tcp.set_read_timeout(None)?;
@@ -378,6 +381,29 @@ impl Tls {
         tcp.set_read_timeout(None)?;
         tcp.set_write_timeout(None)?;
         Ok((BeamStream::Client(Box::new(StreamOwned::new(conn, tcp))), fp))
+    }
+}
+
+/// The handshake failed (usually: a device we're not paired with). Make sure the
+/// TLS alert saying so reaches it: send it, stop writing, and read what it already
+/// sent before closing. Closing with unread data makes Windows reset the
+/// connection, which throws the alert away and leaves only "connection aborted".
+fn refuse_gently(conn: &mut ServerConnection, tcp: &mut TcpStream) {
+    use std::io::Read;
+    while conn.wants_write() {
+        if conn.write_tls(tcp).is_err() {
+            break;
+        }
+    }
+    let _ = tcp.shutdown(std::net::Shutdown::Write);
+    let _ = tcp.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    let mut sink = [0u8; 4096];
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(1) {
+        match tcp.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
     }
 }
 
