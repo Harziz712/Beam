@@ -350,8 +350,8 @@ adb shell mkdir -p "$STATUS"
 adb push .github/testdata/status.jpg "$STATUS/IMG-20261227-WA0001.jpg" >/dev/null
 adb push .github/testdata/status.mp4 "$STATUS/VID-20261227-WA0002.mp4" >/dev/null
 adb shell touch "$STATUS/.nomedia"
-adb shell input keyevent 4
-sleep 1
+adb shell am start -n $PKG/.MainActivity >/dev/null   # back to Beam's home screen
+sleep 2
 screen "hub for status"
 swipe_down; swipe_down
 wait_for 'text="Status"' 10 || fail "no Status tile"
