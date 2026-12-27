@@ -99,6 +99,7 @@ function go(name) {
   $("open-radar").hidden = name === "radar";
   document.body.dataset.view = name;
   if (name === "grab" && typeof onGrabShown === "function") onGrabShown();
+  if (name === "remote") checkMacPermissions();
   render();
 }
 
@@ -443,4 +444,45 @@ listen("dropped", (e) => sendPaths(e.payload));
 
 call("get_state").then((s) => { state = s; go("hub"); });
 call("build").then((b) => { $("build").textContent = b; });
+let os = "windows";
+call("platform").then((p) => {
+  os = p;
+  document.body.dataset.os = p;
+  if (p === "mac") macWording();
+  render();
+});
+
+/** On a Mac, the window says "Mac" (not "PC") and Downloads/Beam. Applies to text drawn later too. */
+function macWording() {
+  const fix = (t) => t.replace(/\bPC\b/g, "Mac").replace(/Downloads\\Beam/g, "Downloads/Beam");
+  const walk = (root) => {
+    const it = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = it.nextNode(); n; n = it.nextNode()) {
+      const v = fix(n.nodeValue);
+      if (v !== n.nodeValue) n.nodeValue = v;
+    }
+    if (root.querySelectorAll) root.querySelectorAll("[aria-label],[title]").forEach((e) => {
+      for (const a of ["aria-label", "title"]) if (e.hasAttribute(a)) { const v = fix(e.getAttribute(a)); if (v !== e.getAttribute(a)) e.setAttribute(a, v); }
+    });
+  };
+  walk(document.body);
+  new MutationObserver((ms) => {
+    for (const m of ms) {
+      if (m.type === "characterData") { const v = fix(m.target.nodeValue); if (v !== m.target.nodeValue) m.target.nodeValue = v; }
+      else m.addedNodes.forEach((n) => (n.nodeType === 3 ? (n.nodeValue = fix(n.nodeValue)) : walk(n)));
+    }
+  }).observe(document.body, { subtree: true, childList: true, characterData: true });
+}
+
+/** Mac only: show what macOS still has to allow, and re-check while the Remote page is open. */
+function checkMacPermissions() {
+  if (os !== "mac") return;
+  call("mac_permissions").then((p) => {
+    $("mac-perms").hidden = p.control && p.screen;
+    $("perm-control").classList.toggle("ok", p.control);
+    $("perm-screen").classList.toggle("ok", p.screen);
+  });
+}
+setInterval(() => { if (view === "remote") checkMacPermissions(); }, 3000);
+document.querySelectorAll("[data-perm]").forEach((b) => b.addEventListener("click", () => call("mac_open_settings", { which: b.dataset.perm })));
 setInterval(render, 30000); // keep "x min ago" fresh

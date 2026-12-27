@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -50,6 +50,41 @@ jobs:
         with:
           name: beam-windows-exe
           path: out/Beam.exe
+          if-no-files-found: error
+
+  mac-app:
+    name: Mac app builds
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Remote-control and screen code builds and passes on macOS
+        run: cargo test -p beam-remote
+      # One Beam.app for both Apple Silicon and Intel Macs. Ad-hoc signed (no Apple
+      # developer account yet), so the first open needs right-click › Open.
+      - name: Build Beam.app (universal)
+        working-directory: apps/windows
+        run: |
+          export BEAM_BUILD="$(date +%F) · ${GITHUB_SHA::7}"
+          npx --yes @tauri-apps/cli@2 build --target universal-apple-darwin --bundles app --ci
+      - name: Package Beam-macOS.zip
+        run: |
+          APP=$(find target -type d -name Beam.app -path "*bundle/macos*" | head -1)
+          echo "Built $APP"
+          lipo -info "$APP/Contents/MacOS/"*
+          codesign -dv "$APP" 2>&1 | head -5 || true
+          mkdir -p out
+          ditto -c -k --keepParent "$APP" out/Beam-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beam-macos-app
+          path: out/Beam-macOS.zip
           if-no-files-found: error
 
   android:

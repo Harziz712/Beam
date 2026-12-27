@@ -440,6 +440,8 @@ fn cmd_discover(args: &[String]) -> io::Result<()> {
 fn platform() -> Platform {
     if cfg!(windows) {
         Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        Platform::Mac
     } else if cfg!(target_os = "android") {
         Platform::Android
     } else {

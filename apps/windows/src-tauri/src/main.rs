@@ -201,7 +201,9 @@ fn any_link() -> bool {
 fn open_file(path: String) -> Result<(), String> {
     #[cfg(windows)]
     let r = std::process::Command::new("explorer").arg(&path).spawn();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(&path).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let r = std::process::Command::new("xdg-open").arg(&path).spawn();
     r.map(|_| ()).map_err(|e| e.to_string())
 }
@@ -220,7 +222,17 @@ fn reveal(path: &Path, select: bool) -> Result<(), String> {
         }
         c
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        // Finder: open the folder, or select the file in it.
+        let mut c = std::process::Command::new("open");
+        if select {
+            c.arg("-R");
+        }
+        c.arg(path);
+        c
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
     let mut cmd = {
         let mut c = std::process::Command::new("xdg-open");
         c.arg(if select { path.parent().unwrap_or(path) } else { path });
@@ -231,7 +243,79 @@ fn reveal(path: &Path, select: bool) -> Result<(), String> {
 
 /// The name phones see. Windows' own PC name for now; a rename setting comes later.
 fn computer_name() -> String {
-    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "This PC".into())
+    #[cfg(target_os = "macos")]
+    {
+        // "Abdulazeez's MacBook Pro", as set in System Settings › General › About.
+        if let Ok(out) = std::process::Command::new("scutil").args(["--get", "ComputerName"]).output() {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "This computer".into())
+}
+
+fn this_platform() -> Platform {
+    if cfg!(target_os = "macos") {
+        Platform::Mac
+    } else if cfg!(windows) {
+        Platform::Windows
+    } else {
+        Platform::Other
+    }
+}
+
+/// "mac", "windows" or "linux": the window adjusts its wording and shows the Mac
+/// permission card.
+#[tauri::command]
+fn platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "mac"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+#[derive(serde::Serialize)]
+struct MacPermissions {
+    /// Move the mouse and type (Accessibility).
+    control: bool,
+    /// See the screen (Screen Recording).
+    screen: bool,
+}
+
+/// What macOS lets Beam do. Elsewhere everything is allowed.
+#[tauri::command]
+fn mac_permissions() -> MacPermissions {
+    #[cfg(target_os = "macos")]
+    return MacPermissions { control: beam_remote::mac::accessibility_ok(), screen: beam_remote::mac::screen_ok() };
+    #[cfg(not(target_os = "macos"))]
+    MacPermissions { control: true, screen: true }
+}
+
+/// Open the right page of System Settings: "control" or "screen".
+#[tauri::command]
+fn mac_open_settings(which: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if which == "screen" {
+            beam_remote::mac::request_screen(); // lists Beam there, the first time
+        }
+        let page = if which == "screen" { "Privacy_ScreenCapture" } else { "Privacy_Accessibility" };
+        std::process::Command::new("open")
+            .arg(format!("x-apple.systempreferences:com.apple.preference.security?{page}"))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = which;
+        Ok(())
+    }
 }
 
 // ----------------------------------------------------------------- main
@@ -287,7 +371,7 @@ fn main() {
             let data = beam_core::default_data_dir();
             let inbox = app.path().download_dir().unwrap_or_else(|_| data.clone()).join("Beam");
             let ytdlp = Arc::new(YtDlp::new(&data));
-            let mut cfg = Config::new(data, inbox, computer_name(), Platform::Windows);
+            let mut cfg = Config::new(data, inbox, computer_name(), this_platform());
             cfg.grab_any_link = any_link();
             // Test hook (debug builds): also announce to these addresses.
             if cfg!(debug_assertions) {
@@ -368,8 +452,18 @@ fn main() {
             grab_preview,
             grab_start,
             grab_cancel,
-            grab_setup
+            grab_setup,
+            platform,
+            mac_permissions,
+            mac_open_settings
         ])
-        .run(tauri::generate_context!())
-        .expect("Beam failed to start");
+        .build(tauri::generate_context!())
+        .expect("Beam failed to start")
+        .run(|_app, _event| {
+            // Mac: clicking the Dock icon brings the (hidden) window back.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_window(_app);
+            }
+        });
 }

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- macOS 15+ asks before an app talks to devices on the local network. -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Beam finds your phone on this Wi-Fi and sends files, the clipboard and remote control straight to it.</string>
+</dict>
+</plist>

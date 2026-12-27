@@ -1469,6 +1469,7 @@ fn platform_name(p: Platform) -> &'static str {
     match p {
         Platform::Android => "android",
         Platform::Windows => "windows",
+        Platform::Mac => "mac",
         Platform::Other => "other",
     }
 }

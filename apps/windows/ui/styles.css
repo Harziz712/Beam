@@ -312,3 +312,15 @@ button:disabled { opacity: .45; cursor: default; }
 .viewed .text { flex: 1; }
 .viewed .stop { padding: 6px 14px; border-radius: 9px; border: 1px solid #7A3A3A; background: #3A1A1A; color: #FFE5E0; font-weight: 600; }
 .viewed .stop:hover { background: #4A2020; }
+
+/* ------------------------------------------------------------ Mac */
+body[data-os="mac"] .only-windows { display: none; }
+.mac-perms { gap: 10px; }
+.mac-perms[hidden] { display: none; }
+.perm { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--card-2); border: 1px solid var(--line); }
+.perm .text { flex: 1; display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
+.perm .text b { color: var(--text); font-size: 13px; }
+.perm-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px rgba(255,176,32,.15); }
+.perm.ok .perm-dot { background: var(--ok); box-shadow: none; }
+.perm.ok button { display: none; }
+.perm.ok .text::after { content: "Allowed"; color: var(--ok); font-weight: 600; }
