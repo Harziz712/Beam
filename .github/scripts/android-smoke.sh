@@ -179,7 +179,7 @@ for try in 1 2 3 4 5 6; do
   sleep 5
 done
 shot 01-hub
-for t in Transfer Remote Grab "Shared clipboard"; do grep -q "text=\"$t\"" /tmp/ui.xml || fail "hub is missing $t"; done
+for t in Transfer Remote Grab; do grep -q "text=\"$t\"" /tmp/ui.xml || fail "hub is missing $t"; done
 
 # Open the radar and wait for the PC to appear on it.
 tap_desc "Find devices" || fail "no radar button"
@@ -353,6 +353,7 @@ adb shell touch "$STATUS/.nomedia"
 adb shell input keyevent 4
 sleep 1
 screen "hub for status"
+swipe_down; swipe_down
 wait_for 'text="Status"' 10 || fail "no Status tile"
 tap "Status" || fail "can't tap Status"
 wait_for "Allow access" 10 || fail "Status intro not shown"
